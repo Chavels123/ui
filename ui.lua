@@ -12733,10 +12733,57 @@ function Page.new(window, options: Options)
 	return self
 end
 
+function Page:_syncSidebarSubItems()
+	local sb = self.window and self.window.sidebar
+	if not sb or not sb.setSubItems then return end
+	if #self.subTabs > 0 then
+		local items = {}
+		for _, st in ipairs(self.subTabs) do
+			table.insert(items, {
+				id = st.id,
+				title = st.title,
+				icon = st.iconName,
+				activate = function()
+					self.window:SelectPage(self.id)
+					self:SelectSubTab(st.id)
+				end,
+			})
+		end
+		sb:setSubItems(self, items)
+		sb:setActiveSubItem(self, if self.activeSubTab then self.activeSubTab.id else nil)
+	elseif self.options.SidebarSubSections ~= false then
+		local items = {}
+		for idx, sec in ipairs(self.sections) do
+			local title = sec.options and sec.options.Title
+			if type(title) == "string" and title ~= "" then
+				local secRef = sec
+				table.insert(items, {
+					id = "sec_" .. tostring(idx),
+					title = title,
+					activate = function()
+						self.window:SelectPage(self.id)
+						task.defer(function()
+							if secRef.Instance and secRef.Instance.Parent then
+								self:ScrollTo(secRef.Instance, true)
+								if self.window.Highlight then
+									local target = (secRef.cards and secRef.cards[1] and secRef.cards[1].Instance) or secRef.container or secRef.Instance
+									self.window:Highlight(target, { Badge = false, Duration = 1.1 })
+								end
+							end
+						end)
+					end,
+				})
+			end
+		end
+		sb:setSubItems(self, items)
+	end
+end
+
 function Page:AddSection(options: Section.Options?)
 	self.empty.Visible = false
 	local section = Section.new(self, options or {})
 	table.insert(self.sections, section)
+	self:_syncSidebarSubItems()
 	return section
 end
 
@@ -12899,6 +12946,9 @@ function Page:SelectSubTab(idOrIndex: string | number, skipMotion: boolean?)
 	else
 		target.container.Position = UDim2.new()
 	end
+	if self.window and self.window.sidebar and self.window.sidebar.setActiveSubItem then
+		self.window.sidebar:setActiveSubItem(self, target.id)
+	end
 	task.defer(function()
 		self:_placeSubIndicator(not skipMotion)
 	end)
@@ -12978,6 +13028,7 @@ function Page:AddSubTab(options: { Id: string?, Title: string, Icon: any?, Badge
 	local subTab = {
 		id = id,
 		title = options.Title,
+		iconName = options.Icon,
 		isSubTab = true,
 		options = { Title = tostring(pageRef.options.Title) .. " › " .. tostring(options.Title) },
 		page = pageRef,
@@ -13065,6 +13116,7 @@ function Page:AddSubTab(options: { Id: string?, Title: string, Icon: any?, Badge
 	else
 		task.defer(function() self:_placeSubIndicator(false) end)
 	end
+	self:_syncSidebarSubItems()
 	return subTab
 end
 
@@ -13450,6 +13502,7 @@ local Animations = require(Core.Animations)
 local Cleanup = require(Core.Cleanup)
 local Icons = require(Core.Icons)
 local Interact = require(Core.Interact)
+local Sound = require(Core.Sound)
 local Account = require(script.Parent.Account)
 local Display = require(script.Parent.Parent.Components.Display)
 
@@ -13491,6 +13544,8 @@ function Sidebar.new(window, parent: GuiObject, options)
 	local self = setmetatable({
 		window = window,
 		rows = {},
+		groupTitles = {},
+		groupHeaders = {},
 		cleanup = Cleanup.new(),
 		selected = nil,
 		results = {},
@@ -13952,6 +14007,57 @@ function Sidebar:_renderProfile()
 	Animations.tween(row, { BackgroundTransparency = alpha }, Theme.Motion.Hover)
 end
 
+local SUB_ROW = 28
+
+function Sidebar:setGroupTitle(group: number, title: string?)
+	self.groupTitles[group] = title
+	local header = self.groupHeaders[group]
+	if header and header.label then
+		local text = if title and title ~= "" then string.upper(tostring(title)) else ""
+		header.label.Text = text
+		header.label.Visible = text ~= ""
+	end
+end
+
+function Sidebar:_makeGroupHeader(group: number, title: string?, order: number, hasPrevious: boolean)
+	local text = if title and title ~= "" then string.upper(tostring(title)) else ""
+	if text == "" and not hasPrevious then
+		return nil
+	end
+	if text == "" then
+		return Factory.new("Frame", {
+			Name = "GroupGap",
+			Size = UDim2.new(1, 0, 0, 10),
+			BackgroundTransparency = 1,
+			LayoutOrder = order,
+			Parent = self.list,
+		})
+	end
+	local h = if hasPrevious then 28 else 22
+	local frame = Factory.new("Frame", {
+		Name = "GroupHeader_" .. tostring(group),
+		Size = UDim2.new(1, 0, 0, h),
+		BackgroundTransparency = 1,
+		LayoutOrder = order,
+		Parent = self.list,
+	}, {
+		Factory.padding(if hasPrevious then 10 else 4, 8, 2, 12),
+	})
+	local lbl = Factory.text({
+		Name = "Caption",
+		Text = text,
+		Typography = "Hint",
+		FontFace = Theme.Fonts.SemiBold,
+		TextSize = 10,
+		Size = UDim2.fromScale(1, 1),
+		TextYAlignment = Enum.TextYAlignment.Bottom,
+		Parent = frame,
+		Theme = { TextColor3 = "TextMuted" },
+	})
+	self.groupHeaders[group] = { frame = frame, label = lbl }
+	return frame
+end
+
 function Sidebar:addPage(page)
 	local options = page.options
 	local group = options.Group or 1
@@ -13966,17 +14072,16 @@ function Sidebar:addPage(page)
 			break
 		end
 	end
-	if not pinned and previous and previous.group ~= group then
-		spacer = Factory.new("Frame", {
-			Name = "GroupGap",
-			Size = UDim2.new(1, 0, 0, 10),
-			BackgroundTransparency = 1,
-			LayoutOrder = count * 2 - 1,
-			Parent = self.list,
-		})
+	local groupTitle = options.Section or options.GroupTitle or self.groupTitles[group]
+	if groupTitle and groupTitle ~= "" then
+		self.groupTitles[group] = groupTitle
+	end
+	if not pinned and (previous == nil or previous.group ~= group) then
+		spacer = self:_makeGroupHeader(group, groupTitle, count * 4 - 3, previous ~= nil)
 	end
 
-	local button = navigationRow(if pinned then self.footerList else self.list, page.id, count * 2)
+	local parentList = if pinned then self.footerList else self.list
+	local button = navigationRow(parentList, page.id, count * 4 - 2)
 
 	local iconSpec = options.Icon or "circle"
 	if type(iconSpec) == "string" then
@@ -13994,6 +14099,57 @@ function Sidebar:addPage(page)
 		Parent = button,
 	}, { Factory.fill() })
 
+	-- Expandable chevron button (>) that rotates smoothly downward (v) when expanded
+	local chevronBtn = Factory.button({
+		Name = "ExpandChevron",
+		Size = UDim2.fromOffset(20, 20),
+		BackgroundTransparency = 1,
+		Visible = false,
+		LayoutOrder = 4,
+		Parent = button,
+		Theme = { BackgroundColor3 = "SurfaceHover" },
+	}, { Factory.corner("XS") })
+	chevronBtn:SetAttribute("NoWindowDrag", true)
+	local chevronIcon = Icons.create({ Icon = "chevron-small-right", Color = "TextMuted" }, 13, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Rotation = 0,
+		Parent = chevronBtn,
+	})
+	Interact.fill(chevronBtn, {
+		Idle = { "SurfaceHover", 1 },
+		Hover = { "SurfaceHover", 0.45 },
+		Press = { "SurfaceActive", 0.2 },
+	}, self.cleanup)
+
+	-- Expandable drawer sitting directly beneath this tab row for sub-tabs / sub-sections
+	local subContainer = Factory.new("Frame", {
+		Name = page.id .. "_SubItems",
+		Size = UDim2.new(1, 0, 0, 0),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Visible = false,
+		LayoutOrder = count * 4 - 1,
+		Parent = parentList,
+	})
+	Factory.new("Frame", {
+		Name = "GuideRail",
+		Position = UDim2.fromOffset(18, 4),
+		Size = UDim2.new(0, 1, 1, -8),
+		BackgroundTransparency = 0.58,
+		Interactable = false,
+		Parent = subContainer,
+		Theme = { BackgroundColor3 = "Border" },
+	})
+	local subList = Factory.new("Frame", {
+		Name = "SubList",
+		Position = UDim2.fromOffset(25, 2),
+		Size = UDim2.new(1, -27, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Parent = subContainer,
+	}, { Factory.list(2) })
+
 	local row = {
 		page = page,
 		group = group,
@@ -14003,6 +14159,15 @@ function Sidebar:addPage(page)
 		spacer = spacer,
 		pinned = pinned,
 		state = "Idle",
+		chevronBtn = chevronBtn,
+		chevronIcon = chevronIcon,
+		subContainer = subContainer,
+		subList = subList,
+		subItems = {},
+		subRows = {},
+		subHeight = 0,
+		expanded = options.Expanded == true,
+		activeSubId = nil,
 	}
 	self:_setBadge(row, options.Badge)
 
@@ -14010,8 +14175,20 @@ function Sidebar:addPage(page)
 		row.state = state
 		self:_paintRow(row, animate)
 	end, self.cleanup)
+	self.cleanup:connect(chevronBtn.Activated, function()
+		if #row.subItems > 0 then
+			Sound.play("click")
+			self:toggleExpand(row)
+		end
+	end)
 	self.cleanup:connect(button.Activated, function()
-		self.window:SelectPage(page.id)
+		-- Clicking an already-selected tab a second time (or double-clicking) expands/collapses its sub-sections!
+		if self.selected == page and #row.subItems > 0 then
+			Sound.play("click")
+			self:toggleExpand(row)
+		else
+			self.window:SelectPage(page.id)
+		end
 	end)
 
 	table.insert(self.rows, row)
@@ -14019,6 +14196,175 @@ function Sidebar:addPage(page)
 		self:_layoutRegions()
 	end
 	return row
+end
+
+function Sidebar:_rowForPage(page)
+	for _, row in ipairs(self.rows) do
+		if row.page == page then
+			return row
+		end
+	end
+	return nil
+end
+
+function Sidebar:_paintSubRows(row)
+	for _, sr in ipairs(row.subRows) do
+		local active = (row.activeSubId ~= nil and sr.id == row.activeSubId)
+		sr.active = active
+		local bgAlpha = if active then 0.84 elseif sr.hovered then 0.65 else 1
+		Interact.recolor(sr.button, { BackgroundColor3 = if active then "Accent" else "SurfaceHover" }, Theme.Motion.Hover)
+		Animations.tween(sr.button, { BackgroundTransparency = bgAlpha }, Theme.Motion.Hover)
+		Interact.recolor(sr.label, { TextColor3 = if active then "Accent" else "TextSecondary" }, Theme.Motion.Hover)
+		sr.label.FontFace = if active then Theme.Fonts.SemiBold else Theme.Fonts.Regular
+		if sr.dot then
+			Interact.recolor(sr.dot, { BackgroundColor3 = if active then "Accent" else "TextMuted" }, Theme.Motion.Hover)
+			Animations.tween(sr.dot, { BackgroundTransparency = if active then 0 else 0.55 }, Theme.Motion.Hover)
+		end
+		if sr.icon then
+			Icons.tint(sr.icon, if active then "Accent" else "TextMuted")
+		end
+	end
+end
+
+function Sidebar:setSubItems(page, items: { { id: string, title: string, icon: any?, activate: () -> () } })
+	local row = self:_rowForPage(page)
+	if not row then return end
+
+	for _, sr in ipairs(row.subRows) do
+		if sr.button and sr.button.Parent then sr.button:Destroy() end
+	end
+	table.clear(row.subRows)
+	row.subItems = items or {}
+
+	local count = #row.subItems
+	row.chevronBtn.Visible = count > 0
+	row.subHeight = if count > 0 then (count * (SUB_ROW + 2) + 4) else 0
+
+	for idx, item in ipairs(row.subItems) do
+		local btn = Factory.button({
+			Name = "Sub_" .. tostring(item.id),
+			Size = UDim2.new(1, 0, 0, SUB_ROW),
+			BackgroundTransparency = 1,
+			LayoutOrder = idx,
+			Parent = row.subList,
+			Theme = { BackgroundColor3 = "SurfaceHover" },
+		}, {
+			Factory.corner("SM"),
+			Factory.padding(0, 8),
+			Factory.list(7, true),
+		})
+		btn:SetAttribute("NoWindowDrag", true)
+
+		local dot = nil
+		local ic = nil
+		if item.icon then
+			ic = Icons.create({ Icon = item.icon, Color = "TextMuted" }, 12, { LayoutOrder = 1, Parent = btn })
+		else
+			dot = Factory.new("Frame", {
+				Size = UDim2.fromOffset(5, 5),
+				BackgroundTransparency = 0.55,
+				LayoutOrder = 1,
+				Parent = btn,
+				Theme = { BackgroundColor3 = "TextMuted" },
+			}, { Factory.round() })
+		end
+
+		local lbl = Factory.text({
+			Text = tostring(item.title or item.id),
+			Typography = "Description",
+			FontFace = Theme.Fonts.Regular,
+			TextSize = 12,
+			Size = UDim2.fromScale(0, 1),
+			LayoutOrder = 2,
+			Parent = btn,
+			Theme = { TextColor3 = "TextSecondary" },
+		}, { Factory.fill() })
+
+		local sr = { id = item.id, button = btn, label = lbl, dot = dot, icon = ic, hovered = false, active = false }
+		btn.MouseEnter:Connect(function()
+			sr.hovered = true
+			self:_paintSubRows(row)
+		end)
+		btn.MouseLeave:Connect(function()
+			sr.hovered = false
+			self:_paintSubRows(row)
+		end)
+		btn.Activated:Connect(function()
+			row.activeSubId = item.id
+			self:_paintSubRows(row)
+			Sound.play("tab")
+			if type(item.activate) == "function" then
+				item.activate()
+			end
+		end)
+		table.insert(row.subRows, sr)
+	end
+
+	if count == 0 then
+		row.expanded = false
+		row.subContainer.Visible = false
+		row.subContainer.Size = UDim2.new(1, 0, 0, 0)
+		row.chevronIcon.Rotation = 0
+	elseif row.expanded then
+		row.subContainer.Visible = true
+		row.subContainer.Size = UDim2.new(1, 0, 0, row.subHeight)
+		row.chevronIcon.Rotation = 90
+	end
+
+	self:_paintSubRows(row)
+	if row.pinned then
+		self:_layoutRegions()
+	end
+	task.defer(function() self:_placePill(false) end)
+end
+
+function Sidebar:setActiveSubItem(page, subId: string?)
+	local row = self:_rowForPage(page)
+	if not row then return end
+	row.activeSubId = subId
+	self:_paintSubRows(row)
+end
+
+function Sidebar:setExpanded(row, expanded: boolean, animate: boolean?)
+	if not row or #row.subItems == 0 then return end
+	local want = expanded == true
+	if row.expanded == want then return end
+	row.expanded = want
+	local doAnim = (animate ~= false) and not Animations.reducedMotion
+	local dur = if doAnim then 0.22 else nil
+
+	Animations.tween(row.chevronIcon, { Rotation = if want then 90 else 0 }, dur, Enum.EasingStyle.Quint)
+	Icons.tint(row.chevronIcon, if want then "Accent" else "TextMuted")
+
+	if want then
+		row.subContainer.Visible = true
+		Animations.tween(row.subContainer, { Size = UDim2.new(1, 0, 0, row.subHeight) }, dur, Enum.EasingStyle.Quint)
+	else
+		Animations.tween(row.subContainer, { Size = UDim2.new(1, 0, 0, 0) }, dur, Enum.EasingStyle.Quint)
+		if doAnim then
+			task.delay(0.23, function()
+				if not self.window.destroyed and not row.expanded and row.subContainer and row.subContainer.Parent then
+					row.subContainer.Visible = false
+				end
+			end)
+		else
+			row.subContainer.Visible = false
+		end
+	end
+
+	if row.pinned then
+		self:_layoutRegions(doAnim)
+	end
+	task.defer(function() self:_placePill(false) end)
+	if doAnim then
+		task.delay(0.12, function() if not self.window.destroyed then self:_placePill(false) end end)
+		task.delay(0.24, function() if not self.window.destroyed then self:_placePill(false) end end)
+	end
+end
+
+function Sidebar:toggleExpand(row)
+	if not row then return end
+	self:setExpanded(row, not row.expanded, true)
 end
 
 function Sidebar:_isActive(row): boolean
@@ -14044,25 +14390,31 @@ function Sidebar:_paintRow(row, animate: boolean?)
 	Animations.tween(row.button, { BackgroundTransparency = alpha }, if animate then Theme.Motion.Hover else nil)
 end
 
--- Sizes the scrolling list around whatever is pinned beneath it.
-function Sidebar:_layoutRegions()
+-- Sizes the scrolling list around whatever is pinned beneath it (including expanded sub-items).
+function Sidebar:_layoutRegions(animate: boolean?)
 	local pinned = 0
+	local pinnedHeight = 0
 	for _, row in self.rows do
 		if row.pinned then
 			pinned += 1
+			pinnedHeight += ROW
+			if row.expanded and row.subHeight and row.subHeight > 0 then
+				pinnedHeight += row.subHeight + 1
+			end
 		end
 	end
-	local footer = if pinned > 0 then FOOTER_TOP + pinned * ROW + (pinned - 1) else 0
+	local footer = if pinned > 0 then FOOTER_TOP + pinnedHeight + math.max(0, pinned - 1) else 0
 	local reserved = BOTTOM + footer + (if pinned > 0 then 6 else 0)
 	self.footer.Visible = pinned > 0
-	self.footer.Size = UDim2.new(1, 0, 0, footer)
-	self.list.Size = UDim2.new(1, 0, 1, -NAV_Y - reserved)
+	local dur = if animate and not Animations.reducedMotion then 0.22 else nil
+	Animations.tween(self.footer, { Size = UDim2.new(1, 0, 0, footer) }, dur, Enum.EasingStyle.Quint)
+	Animations.tween(self.list, { Size = UDim2.new(1, 0, 1, -NAV_Y - reserved) }, dur, Enum.EasingStyle.Quint)
 	if self.pillLayer then
 		self.pillLayer.Position = UDim2.fromOffset(0, PROFILE_Y)
 		self.pillLayer.Size = UDim2.new(1, 0, 1, -PROFILE_Y - BOTTOM)
 	end
 	self.fadeTop.Position = UDim2.fromOffset(0, NAV_Y)
-	self.fadeBottom.Position = UDim2.new(0, 0, 1, -reserved)
+	Animations.tween(self.fadeBottom, { Position = UDim2.new(0, 0, 1, -reserved) }, dur, Enum.EasingStyle.Quint)
 end
 
 function Sidebar:_setBadge(row, text: string?)
@@ -14099,6 +14451,9 @@ function Sidebar:removePage(page)
 	for i, row in self.rows do
 		if row.page == page then
 			row.button:Destroy()
+			if row.subContainer then
+				row.subContainer:Destroy()
+			end
 			if row.spacer then
 				row.spacer:Destroy()
 			end
@@ -14282,6 +14637,9 @@ function Sidebar:_filter(text: string)
 		-- Pinned rows sit outside the list that search results replace.
 		if not row.pinned then
 			row.button.Visible = not searching
+			if row.subContainer then
+				row.subContainer.Visible = (not searching) and row.expanded and (#row.subItems > 0)
+			end
 		end
 		if row.spacer then
 			row.spacer.Visible = not searching
@@ -15450,6 +15808,8 @@ function Home.build(window, options: Options?)
 		Description = options.Description or "Dashboard & quick controls",
 		Icon = options.Icon or "house",
 		Group = 0,
+		Section = options.Section,
+		SidebarSubSections = false,
 		AutoSelect = options.SelectOnStart ~= false,
 		Keywords = "home dashboard overview status quick actions server fps ping",
 		Aliases = { "dashboard", "overview" },
@@ -16386,6 +16746,33 @@ function Home.build(window, options: Options?)
 				switcher.Set(targetView, true)
 			end
 			transitionHomeView(targetView)
+			if window.sidebar and window.sidebar.setActiveSubItem then
+				window.sidebar:setActiveSubItem(page, targetView)
+			end
+		end
+
+		if window.sidebar and window.sidebar.setSubItems then
+			window.sidebar:setSubItems(page, {
+				{
+					id = "overview",
+					title = "Overview",
+					icon = "dashboard",
+					activate = function()
+						window:SelectPage(page.id)
+						selectHomeView("overview")
+					end,
+				},
+				{
+					id = "updates",
+					title = "Update Log",
+					icon = "list-bulleted",
+					activate = function()
+						window:SelectPage(page.id)
+						selectHomeView("updates")
+					end,
+				},
+			})
+			window.sidebar:setActiveSubItem(page, "overview")
 		end
 
 		onTheme(function()
@@ -25076,6 +25463,24 @@ end
 
 function Window:GetDragSkeleton(): boolean
 	return self.dragSkeleton == true
+end
+
+function Window:SetGroupTitle(group: number, title: string?)
+	if self.sidebar and self.sidebar.setGroupTitle then
+		self.sidebar:setGroupTitle(group, title)
+	end
+end
+
+function Window:ExpandSidebarPage(pageId: string, expanded: boolean?)
+	local page = self.pages[pageId]
+	if not page or not self.sidebar then return end
+	local row = self.sidebar:_rowForPage(page)
+	if not row then return end
+	if expanded == nil then
+		self.sidebar:toggleExpand(row)
+	else
+		self.sidebar:setExpanded(row, expanded, true)
+	end
 end
 
 function Window:SetSidebarWidth(width: number?)
