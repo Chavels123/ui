@@ -16481,7 +16481,7 @@ function Home.build(window, options: Options?)
 				Display.empty({
 					Icon = "list-bulleted",
 					Title = if totalCount == 0 then "No updates posted yet" else "No matching updates",
-					Hint = if totalCount == 0 then "Check back later!" else "Try switching the filter back to All.",
+					Hint = if totalCount == 0 then "Use Home:AddUpdateLog() or Home.UpdateLogs to list new features." else "Try switching the filter back to All.",
 					Height = 130,
 				}).Parent = emptyCard
 			elseif animateCards and not Animations.reducedMotion then
@@ -20873,7 +20873,8 @@ function Intro.play(window, options: (boolean | string | Options)?, onComplete: 
 				report = Intro.scanAll(cfg)
 			else
 				local glass = window.options.Acrylic == true
-				local panelWidth = math.min(540, math.max(360, math.floor((window.size.X or 860) * 0.66)))
+				local winW = math.max(260, window.size.X or 860)
+				local panelWidth = math.min(540, math.max(240, math.floor(winW - 40)))
 				local initGroup = Factory.new("CanvasGroup", {
 					Name = "InitDiagnostic",
 					AnchorPoint = Vector2.new(0.5, 0.5),
@@ -21001,8 +21002,9 @@ function Intro.play(window, options: (boolean | string | Options)?, onComplete: 
 					LayoutOrder = 3,
 					Parent = initGroup,
 				})
+				local cols = if panelWidth >= 370 then 2 else 1
 				local gap = 8
-				local cellW = math.floor((panelWidth - gap) / 2)
+				local cellW = math.floor((panelWidth - gap * (cols - 1)) / cols)
 				Factory.new("UIGridLayout", {
 					CellPadding = UDim2.fromOffset(gap, 7),
 					CellSize = UDim2.fromOffset(cellW, 42),
@@ -23806,6 +23808,22 @@ function ThemeManager.new(window, parent: Instance, options)
 		makeOptionStrip(17, "Drag Skeleton", { "Off", "On" }, function()
 			return if window:GetDragSkeleton() then "On" else "Off"
 		end, function(v) window:SetDragSkeleton(v == "On") end)
+
+		makeOptionStrip(18, "Device Preview", { "Desktop", "Phone H", "Phone V" }, function()
+			local m = if window.GetPreviewMode then window:GetPreviewMode() else "Desktop"
+			if m == "Phone Landscape" then return "Phone H"
+			elseif m == "Phone Portrait" then return "Phone V"
+			else return "Desktop" end
+		end, function(v)
+			if not window.SetPreviewMode then return end
+			if v == "Phone H" then
+				window:SetPreviewMode("Phone Landscape")
+			elseif v == "Phone V" then
+				window:SetPreviewMode("Phone Portrait")
+			else
+				window:SetPreviewMode("Desktop")
+			end
+		end)
 	end
 
 	local function syncThemeUI()
@@ -24013,6 +24031,9 @@ function Window.new(options: Options)
 		narrow = false,
 		toggleKey = options.ToggleKey,
 		dragSkeleton = options.DragSkeleton == true,
+		previewMode = "Desktop",
+		_previewSaved = nil,
+		_previewBanner = nil,
 		customSidebarWidth = if type(options.SidebarWidth) == "number" then math.clamp(options.SidebarWidth, 180, 320) else nil,
 		_bgImage = options.Background or "",
 		_bgTransparency = math.clamp(tonumber(options.BackgroundImageTransparency) or 0.72, 0, 1),
@@ -24594,6 +24615,11 @@ function Window:_bindInput()
 end
 
 function Window:_fitScale(vp: Vector2): number
+	if self.previewMode == "Phone Landscape" then
+		return math.min(self.options.Scale, 0.88)
+	elseif self.previewMode == "Phone Portrait" then
+		return math.min(self.options.Scale, 0.90)
+	end
 	if not self.options.AutoScale then
 		return self.options.Scale
 	end
@@ -24613,14 +24639,17 @@ function Window:_apply(animate: boolean?)
 	local scale = self:_fitScale(vp)
 	self.scale = scale
 	local room = Vector2.new(math.floor((vp.X - MARGIN * 2) / scale), math.floor((vp.Y - MARGIN * 2) / scale))
-	self.compact = self.options.AutoScale == true and UserInputService.TouchEnabled == true
-		and math.min(vp.X, vp.Y) <= COMPACT_VIEWPORT
+	local inPhonePreview = (self.previewMode == "Phone Landscape" or self.previewMode == "Phone Portrait")
+	self.compact = inPhonePreview or (self.options.AutoScale == true and UserInputService.TouchEnabled == true
+		and math.min(vp.X, vp.Y) <= COMPACT_VIEWPORT)
 
-	if self.maximized then
+	if self.maximized and not inPhonePreview then
 		self.size = room
 		self.position = Vector2.new(MARGIN, MARGIN)
 	else
-		local width, height = math.max(self.size.X, self.minSize.X), math.max(self.size.Y, self.minSize.Y)
+		local minW = if inPhonePreview then 340 else self.minSize.X
+		local minH = if inPhonePreview then 300 else self.minSize.Y
+		local width, height = math.max(self.size.X, minW), math.max(self.size.Y, minH)
 		if self.compact then
 			width, height = math.min(width, room.X), math.min(height, room.Y)
 		end
@@ -25463,6 +25492,128 @@ end
 
 function Window:GetDragSkeleton(): boolean
 	return self.dragSkeleton == true
+end
+
+function Window:GetPreviewMode(): string
+	return self.previewMode or "Desktop"
+end
+
+-- Simulates real Mobile Phone layouts right on PC ("Desktop" | "Phone Landscape" | "Phone Portrait").
+function Window:SetPreviewMode(mode: string)
+	if self.destroyed then return end
+	local target = if mode == "Phone Landscape" or mode == "Phone H" or mode == "Landscape" then "Phone Landscape"
+		elseif mode == "Phone Portrait" or mode == "Phone V" or mode == "Portrait" then "Phone Portrait"
+		else "Desktop"
+	if self.previewMode == target then return end
+
+	if self.previewMode == "Desktop" then
+		self._previewSaved = { size = self.size, position = self.position, maximized = self.maximized }
+	end
+
+	self.previewMode = target
+	self.maximized = false
+	self.drawerOpen = false
+
+	if target == "Phone Landscape" then
+		self.size = Vector2.new(600, 340)
+	elseif target == "Phone Portrait" then
+		self.size = Vector2.new(375, 610)
+	elseif self._previewSaved then
+		self.size = self._previewSaved.size
+		self.position = self._previewSaved.position
+		self.maximized = self._previewSaved.maximized == true
+		self._previewSaved = nil
+	end
+
+	-- Re-center phone preview nicely in viewport
+	local vp = self.safeArea.AbsoluteSize
+	if target ~= "Desktop" and vp.X > 0 and vp.Y > 0 then
+		local sc = self:_fitScale(vp)
+		local actual = self.size * sc
+		self.position = Vector2.new(
+			math.max(MARGIN, math.round((vp.X - actual.X) / 2)),
+			math.max(MARGIN + 36, math.round((vp.Y - actual.Y) / 2))
+		)
+	end
+
+	-- Show floating Mobile Preview Switcher Banner at top-center while simulating a phone
+	if self._previewBanner then
+		self._previewBanner:Destroy()
+		self._previewBanner = nil
+	end
+	if target ~= "Desktop" then
+		local bar = Factory.new("Frame", {
+			Name = "MobilePreviewBanner",
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 0, 10),
+			Size = UDim2.fromOffset(0, 30),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundTransparency = 0.08,
+			ZIndex = 95,
+			Parent = self.safeArea,
+			Theme = { BackgroundColor3 = "Palette" },
+		}, {
+			Factory.round(),
+			Factory.stroke("Accent", 0.35),
+			Factory.padding(0, 10),
+			Factory.list(6, true),
+		})
+		Icons.create({ Icon = "phone-volume", Color = "Accent" }, 13, { LayoutOrder = 1, Parent = bar })
+		Factory.text({
+			Text = if target == "Phone Landscape" then "Phone Landscape (600×340)" else "Phone Portrait (375×610)",
+			Typography = "Hint",
+			FontFace = Theme.Fonts.SemiBold,
+			TextSize = 11,
+			Size = UDim2.fromScale(0, 1),
+			AutomaticSize = Enum.AutomaticSize.X,
+			TextTruncate = Enum.TextTruncate.None,
+			LayoutOrder = 2,
+			Parent = bar,
+			Theme = { TextColor3 = "TextPrimary" },
+		})
+
+		local function makeBannerBtn(order: number, txt: string, accent: boolean?, onClick: () -> ())
+			local b = Factory.button({
+				Size = UDim2.fromOffset(0, 20),
+				AutomaticSize = Enum.AutomaticSize.X,
+				BackgroundTransparency = if accent then 0.15 else 0.72,
+				LayoutOrder = order,
+				Parent = bar,
+				Theme = { BackgroundColor3 = if accent then "Accent" else "SurfaceActive" },
+			}, { Factory.round(), Factory.padding(0, 8) })
+			Factory.text({
+				Text = txt,
+				Typography = "Hint",
+				FontFace = Theme.Fonts.SemiBold,
+				TextSize = 10,
+				Size = UDim2.fromScale(0, 1),
+				AutomaticSize = Enum.AutomaticSize.X,
+				TextTruncate = Enum.TextTruncate.None,
+				Parent = b,
+				Theme = { TextColor3 = if accent then "OnAccent" else "TextPrimary" },
+			})
+			b.Activated:Connect(onClick)
+		end
+
+		makeBannerBtn(3, if target == "Phone Landscape" then "Rotate Portrait" else "Rotate Landscape", false, function()
+			Sound.play("click")
+			self:SetPreviewMode(if target == "Phone Landscape" then "Phone Portrait" else "Phone Landscape")
+		end)
+		makeBannerBtn(4, "Exit to Desktop", true, function()
+			Sound.play("click")
+			self:SetPreviewMode("Desktop")
+		end)
+		self._previewBanner = bar
+		self.cleanup:add(function()
+			if self._previewBanner then self._previewBanner:Destroy(); self._previewBanner = nil end
+		end)
+	end
+
+	self:_apply(true)
+	if self.mobileLauncher then
+		self.mobileLauncher:_place()
+		self.mobileLauncher:refresh()
+	end
 end
 
 function Window:SetGroupTitle(group: number, title: string?)
