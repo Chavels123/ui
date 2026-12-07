@@ -16481,7 +16481,7 @@ function Home.build(window, options: Options?)
 				Display.empty({
 					Icon = "list-bulleted",
 					Title = if totalCount == 0 then "No updates posted yet" else "No matching updates",
-					Hint = if totalCount == 0 then "Use Home:AddUpdateLog() or Home.UpdateLogs to list new features." else "Try switching the filter back to All.",
+					Hint = if totalCount == 0 then "Check back later!" else "Try switching the filter back to All.",
 					Height = 130,
 				}).Parent = emptyCard
 			elseif animateCards and not Animations.reducedMotion then
