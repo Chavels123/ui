@@ -1,6 +1,6 @@
 -- MacUI | https://github.com/Ngducok/MacUI-luau
 local nodes = { [""] = { Name = "MacUI" } }
-for _, path in { "Components", "Core", "Data", "Overlays", "Window", "Components/AnimatedImage", "Components/AutoPlayFeature", "Components/Button", "Components/ButtonRow", "Components/Card", "Components/ColorPicker", "Components/Control", "Components/Display", "Components/Dropdown", "Components/Input", "Components/Keybind", "Components/Primitives", "Components/PrioritySelector", "Components/Segmented", "Components/Slider", "Components/Stepper", "Components/Toggle", "Components/UpdateLog", "Core/Animations", "Core/Blur", "Core/Cleanup", "Core/Factory", "Core/Icons", "Core/Input", "Core/Interact", "Core/Registry", "Core/Shadow", "Core/Store", "Core/Theme", "Core/Util", "Data/UpdateLogs", "Overlays/CommandPalette", "Overlays/Dialog", "Overlays/DynamicIsland", "Overlays/Notifications", "Overlays/PopupManager", "Window/Account", "Window/DragResize", "Components/ConfigManager", "Components/Log", "Components/Table", "Components/ThemeManager", "Core/Sound", "Overlays/Backdrop", "Overlays/Gate", "Overlays/Intro", "Window/Home", "Window/MobileLauncher", "Window/Page", "Window/Section", "Window/Sidebar", "Window/Window", "Components/AutoPlayFeature/StepStore", "Components/AutoPlayFeature/UnitCatalogStore" } do
+for _, path in { "Components", "Core", "Data", "Overlays", "Window", "Components/AnimatedImage", "Components/AutoPlayFeature", "Components/Button", "Components/ButtonRow", "Components/Card", "Components/ColorPicker", "Components/Control", "Components/Display", "Components/Dropdown", "Components/Input", "Components/Keybind", "Components/Primitives", "Components/PrioritySelector", "Components/Segmented", "Components/Slider", "Components/Stepper", "Components/Toggle", "Components/UpdateLog", "Core/Animations", "Core/Blur", "Core/Cleanup", "Core/Factory", "Core/Icons", "Core/Input", "Core/Interact", "Core/Registry", "Core/Shadow", "Core/Store", "Core/Theme", "Core/Util", "Data/UpdateLogs", "Overlays/CommandPalette", "Overlays/Dialog", "Overlays/DynamicIsland", "Overlays/Notifications", "Overlays/Tasks", "Overlays/LayoutEditor", "Overlays/PopupManager", "Window/Account", "Window/DragResize", "Components/ConfigManager", "Components/Log", "Components/Table", "Components/ThemeManager", "Core/Sound", "Overlays/Backdrop", "Overlays/Gate", "Overlays/Intro", "Window/Home", "Window/MobileLauncher", "Window/Page", "Window/Section", "Window/Sidebar", "Window/Window", "Components/AutoPlayFeature/StepStore", "Components/AutoPlayFeature/UnitCatalogStore" } do
     local parent, name = string.match(path, "^(.*)/([^/]+)$")
     if not name then parent, name = "", path end
     local node = { Name = name, Parent = nodes[parent] }
@@ -857,17 +857,31 @@ function AutoPlay.new(ctx, parent, options)
 	self.ready = true
 	self:register("auto play unit placement queue")
 	if options.CatalogProvider then
-		task.spawn(function()
+		local function loadCatalog(work)
+			if self.destroyed then return "Catalog view closed." end
+			local previous = self.catalog
+			self:_setLoading(true)
+			self:_filterCatalog()
+			if work then work:Update("Waiting for catalog data…") end
 			local ok, records = pcall(options.CatalogProvider)
-			if self.destroyed then return end
+			if self.destroyed or (work and work:IsCancelled()) then return "Catalog view closed." end
+			if self.catalog ~= previous then return "Catalog was updated separately." end
+			if work then work:Update("Updating the unit list…") end
 			if ok then ok, records = pcall(self.SetCatalog, self, records) end
 			if not ok then
 				warn(`[MacUI Auto Play] catalog provider failed: {records}`)
 				self:_setLoading(false, true)
 				self:_filterCatalog()
 				self:_notice("Units could not be loaded.", "Danger")
+				if work then error("Units could not be loaded.", 0) end
 			end
-		end)
+			return `{#self.catalog.units} units loaded.`
+		end
+		if ctx.runTask then
+			ctx.runTask({ Title = "Load unit catalog", Retry = true }, loadCatalog)
+		else
+			task.spawn(loadCatalog)
+		end
 	end
 	return self
 end
@@ -1428,7 +1442,7 @@ function AutoPlay:_filterCatalog()
 	self.catalogBusy.Visible = busy
 	self.catalogState.Visible = #matches == 0 and not busy
 	self.catalogEmpty.Text = if failed then "Units could not be loaded." elseif total == 0 then "No units available." else "No matching units."
-	self.catalogHint.Text = if failed then "Restart the hub to try again."
+	self.catalogHint.Text = if failed then (if self.ctx.runTask then "Open Tasks to retry." else "Restart the hub to try again.")
 		elseif total == 0 then "Units you own in the game will show up here."
 		else "Try another name or rarity."
 	Theme.bind(self.catalogEmpty, { TextColor3 = if failed then "Danger" else "TextSecondary" })
@@ -1894,7 +1908,7 @@ Button.Variants = VARIANTS
 
 -- Plain styled button, usable anywhere (dialogs, headers, inputs).
 -- Set button.Interactable = false to disable it; the fill and label fade on their own.
-function Button.make(options: { [string]: any }): TextButton
+function Button.make(options: { [string]: any }): (TextButton, TextLabel?)
 	local variant = VARIANTS[options.Variant or "Secondary"] or VARIANTS.Secondary
 	local height = options.Height or HEIGHT
 
@@ -2123,6 +2137,7 @@ end
 
 -- Components/Card
 loaders[nodes["Components/Card"]] = function(script, require)
+local UserInputService = game:GetService("UserInputService")
 local Core = script.Parent.Parent.Core
 local Overlays = script.Parent.Parent.Overlays
 local Theme = require(Core.Theme)
@@ -2162,6 +2177,7 @@ local CONTROLS = {
 
 local PAD_X = 14
 local ICON = 20
+local TOUCH_PIN_SIZE = 48
 
 local Card = {}
 Card.__index = Card
@@ -2175,6 +2191,7 @@ export type Options = {
 	Badge: string?,
 	BadgeKind: string?,
 	Collapsible: boolean?,
+	LayoutEditable: boolean?,
 	DefaultExpanded: boolean?,
 	Toggle: boolean?,
 	Default: boolean?,
@@ -2272,6 +2289,7 @@ function Card.new(section, options: Options)
 		self.cleanup:add(ctx.registry:add({
 			id = self.registryKey,
 			kind = "card",
+			flagId = self.enabledId,
 			title = options.Title,
 			subtitle = ctx.searchPath,
 			keywords = `{options.Description or ""} {options.Keywords or ""}`,
@@ -2284,7 +2302,7 @@ function Card.new(section, options: Options)
 				self:Focus()
 			end,
 			visible = function()
-				return self.visible
+				return self.Instance.Visible
 			end,
 		}))
 	end
@@ -2416,7 +2434,7 @@ function Card:_buildHeader()
 		local layout = header:FindFirstChildOfClass("UIListLayout")
 		layout.Padding = UDim.new(0, 6)
 		local top = Factory.new("Frame", {
-			Size = UDim2.new(1, 0, 0, ICON + 4),
+			Size = UDim2.new(1, 0, 0, if UserInputService.TouchEnabled then TOUCH_PIN_SIZE else ICON + 4),
 			BackgroundTransparency = 1,
 			LayoutOrder = 1,
 			Parent = header,
@@ -2436,12 +2454,14 @@ function Card:_buildHeader()
 		self:SetBadge(options.Badge, options.BadgeKind)
 	end
 
-	-- Pinned Favorites star button (shown on hover or highlighted in Accent when pinned)
+	-- Touch uses the same glyph with a larger independent hit target.
 	local winRef = self.section and self.section.page and self.section.page.window
 	if options.Pinnable ~= false and options.Searchable ~= false and winRef and winRef.TogglePinCard then
+		local touch = UserInputService.TouchEnabled
+		local hitSize = if touch then TOUCH_PIN_SIZE else 22
 		local pinBtn = Factory.button({
 			Name = "PinFavorite",
-			Size = UDim2.fromOffset(22, 22),
+			Size = UDim2.fromOffset(hitSize, hitSize),
 			BackgroundTransparency = 1,
 			LayoutOrder = 2,
 			Parent = self.actions,
@@ -2451,7 +2471,7 @@ function Card:_buildHeader()
 		local pinIcon = Icons.create({ Icon = "star", Color = "TextMuted" }, 13, {
 			AnchorPoint = Vector2.new(0.5, 0.5),
 			Position = UDim2.fromScale(0.5, 0.5),
-			TextTransparency = 0.65,
+			TextTransparency = 0,
 			Parent = pinBtn,
 		})
 		self.pinButton = pinBtn
@@ -2462,9 +2482,9 @@ function Card:_buildHeader()
 			local pinned = self.pinned == true
 			local dur = if animate then Theme.Motion.Hover else nil
 			local show = pinned or hoveringHeader
-			Icons.tint(pinIcon, if pinned then "Accent" else "TextMuted")
-			Animations.tween(pinIcon, { TextTransparency = if pinned then 0 elseif show then 0.25 else 0.78 }, dur)
-			Animations.tween(pinBtn, { BackgroundTransparency = if pinned then 0.85 else 1 }, dur)
+			Icons.tint(pinIcon, if pinned then "Accent" elseif touch then "TextSecondary" else "TextMuted")
+			Animations.tween(pinIcon, { TextTransparency = if pinned or touch then 0 elseif show then 0.25 else 0.78 }, dur)
+			Animations.tween(pinBtn, { BackgroundTransparency = if pinned then 0.85 elseif touch then 0.94 else 1 }, dur)
 		end
 		self._paintPin = paintPin
 		paintPin(false)
@@ -2573,12 +2593,13 @@ end
 function Card:_fitDropdownHeight()
 	local shown = 0
 	for _, control in self.controls do
-		if control.visible ~= false then
+		if control.Instance.Visible then
 			shown += 1
 		end
 	end
 	local rows = math.ceil(shown / (self.dropdownColumns or 1))
-	self.content.Size = UDim2.new(1, 0, 0, if rows > 0 then rows * 54 + (rows - 1) * 12 + 24 else 0)
+	local height, gap = math.max(54, self.layoutTileHeight or 0), self.layoutGap or 12
+	self.content.Size = UDim2.new(1, 0, 0, if rows > 0 then rows * height + (rows - 1) * gap + 24 else 0)
 end
 
 function Card:_fitDropdownGrid()
@@ -2592,14 +2613,22 @@ function Card:_fitDropdownGrid()
 	if self.options.Responsive == false and type(self.options.Columns) == "number" then
 		columns = math.min(self.options.Columns, math.max(1, math.floor((width + 10) / 180)))
 	end
+	if self.layoutColumns then columns = math.min(self.layoutColumns, columns) end
 	self.dropdownColumns = columns
-	local cell = math.max(1, math.floor((width - 10 * (columns - 1)) / columns))
-	if self.dropdownCell ~= cell then
-		self.dropdownCell = cell
-		self.dropdownLayout.CellSize = UDim2.fromOffset(cell, 54)
+	local gap, height = self.layoutGap or 10, math.max(54, self.layoutTileHeight or 0)
+	local cell = math.max(1, math.floor((width - gap * (columns - 1)) / columns))
+	if self.dropdownCell ~= cell or self.dropdownCellHeight ~= height or self.dropdownGap ~= self.layoutGap then
+		self.dropdownCell, self.dropdownCellHeight, self.dropdownGap = cell, height, self.layoutGap
+		self.dropdownLayout.CellPadding = UDim2.fromOffset(gap, self.layoutGap or 12)
+		self.dropdownLayout.CellSize = UDim2.fromOffset(cell, height)
 	end
 	self.dropdownLayout.FillDirectionMaxCells = columns
 	self:_fitDropdownHeight()
+end
+
+function Card:_applyLayoutSettings(columns, tileHeight, gap)
+	self.layoutColumns, self.layoutTileHeight, self.layoutGap = columns, tileHeight, gap
+	self:_fitDropdownGrid()
 end
 
 function Card:_buildSwitch()
@@ -2847,6 +2876,19 @@ function Card:_add(kind: string, options: { [string]: any })
 		end
 	end
 	table.insert(self.controls, control)
+	local editor = self.ctx.layoutEditor
+	if editor and self.layoutKey then
+		local gridItem = self.compactDropdowns
+		control.layoutKey = editor:register(self.ctx, self.layoutKey .. "/controls",
+			`control:{options.Id or self.controlOrder}`, control, {
+				Kind = kind, Parent = self.layoutKey, Editable = options.LayoutEditable,
+				Width = not gridItem, GridItem = gridItem,
+				HeightTarget = if gridItem then nil else (if kind == "Button" then control.button else control.header or control.Instance),
+				Button = kind == "Button" and not gridItem,
+				GridOwner = if control.compactDropdowns then control else nil,
+				OnVisibility = if gridItem then function() self:_fitDropdownHeight() end else nil,
+			})
+	end
 	if self.disabled then
 		control:SetDisabled(true)
 	end
@@ -2980,7 +3022,7 @@ end
 
 function Card:SetVisible(visible: boolean)
 	self.visible = visible
-	self.Instance.Visible = visible
+	self.Instance.Visible = visible and not self.layoutHidden
 	self.section:_refresh()
 end
 
@@ -3542,6 +3584,7 @@ function Control:register(kind: string?)
 	self.cleanup:add(ctx.registry:add({
 		id = key,
 		kind = "control",
+		flagId = self.id,
 		title = options.Title,
 		subtitle = ctx.searchPath,
 		keywords = `{kind or ""} {options.Keywords or ""} {options.Description or ""}`,
@@ -3556,7 +3599,7 @@ function Control:register(kind: string?)
 			end
 		end,
 		visible = function()
-			return self.visible
+				return self.Instance.Visible
 		end,
 	}))
 end
@@ -3621,7 +3664,7 @@ end
 
 function Control:SetVisible(visible: boolean)
 	self.visible = visible
-	self.Instance.Visible = visible
+	self.Instance.Visible = visible and not self.layoutHidden
 end
 
 function Control:SetTitle(title: string)
@@ -3904,6 +3947,9 @@ function Progress.new(ctx, parent, options)
 		Parent = rail,
 		Theme = { BackgroundColor3 = options.Color or "Accent" },
 	}, { Factory.corner(2) })
+	self.cleanup:add(function()
+		if self.stopShimmer then self.stopShimmer() end
+	end)
 	self:SetValue(options.Value)
 	return self
 end
@@ -3930,7 +3976,6 @@ function Progress:SetValue(value: number?)
 			tween:Cancel()
 			self.fill.Position = UDim2.new()
 		end
-		self.cleanup:add(self.stopShimmer)
 		return
 	end
 	local alpha = math.clamp(value, 0, 1)
@@ -7489,6 +7534,7 @@ Registry.__index = Registry
 export type Entry = {
 	id: string,
 	kind: "page" | "card" | "control",
+	flagId: string?,
 	title: string,
 	subtitle: string?,
 	keywords: string?,
@@ -7785,7 +7831,8 @@ local function decode(value: any): any
 	end
 	if value.__enum then
 		local ok, item = pcall(function()
-			return Enum[value.__enum][value.name]
+			local enumType = string.gsub(value.__enum, "^Enum%.", "")
+			return Enum[enumType][value.name]
 		end)
 		return if ok then item else nil
 	end
@@ -8596,6 +8643,7 @@ end
 
 -- Overlays/CommandPalette
 loaders[nodes["Overlays/CommandPalette"]] = function(script, require)
+local UserInputService = game:GetService("UserInputService")
 local Core = script.Parent.Parent.Core
 local Theme = require(Core.Theme)
 local Factory = require(Core.Factory)
@@ -8754,7 +8802,7 @@ function CommandPalette:open(initial: string?)
 		Name = "Query",
 		ClassName = "TextBox",
 		Position = UDim2.fromOffset(44, 0),
-		Size = UDim2.new(1, -106, 0, HEADER),
+		Size = UDim2.new(1, -128, 0, HEADER),
 		Text = initial or (if window.options.PalettePreserveQuery then self.lastQuery else ""),
 		Typography = "Search",
 		PlaceholderText = "Search features, settings and pages...",
@@ -8765,16 +8813,21 @@ function CommandPalette:open(initial: string?)
 		Theme = { PlaceholderColor3 = "PalettePlaceholder" },
 	})
 	session.query = query
-	Factory.text({
-		Text = "ESC",
-		Typography = "Hint",
-		TextXAlignment = Enum.TextXAlignment.Center,
-		Position = UDim2.new(1, -48, 0, 16),
-		Size = UDim2.fromOffset(32, 20),
-		BackgroundTransparency = 0,
+	local closeButton = Factory.button({
+		Name = "CloseSearch",
+		Position = UDim2.new(1, -76, 0, 4),
+		Size = UDim2.fromOffset(68, 44),
+		BackgroundTransparency = 0.35,
 		Parent = surface,
-		Theme = { TextColor3 = "TextSecondary", BackgroundColor3 = "SurfaceHover" },
-	}, { Factory.corner("XS") })
+		Theme = { BackgroundColor3 = "SurfaceHover" },
+	}, { Factory.corner("SM") })
+	Factory.text({
+		Text = "Close", Typography = "Hint", TextXAlignment = Enum.TextXAlignment.Center,
+		Size = UDim2.fromScale(1, 1), Parent = closeButton,
+	})
+	cleanup:connect(closeButton.Activated, function()
+		if self.session == session and self.popup then self.popup.close() end
+	end)
 	Factory.new("Frame", {
 		Position = UDim2.fromOffset(0, HEADER),
 		Size = UDim2.new(1, 0, 0, 1),
@@ -8801,7 +8854,8 @@ function CommandPalette:open(initial: string?)
 		Theme = { BackgroundColor3 = "PaletteDivider" },
 	})
 	Factory.text({
-		Text = "↑↓  Navigate     ↵  Open     Esc  Close",
+		Text = if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+			then "Tap a result to open it" else "↑↓  Navigate     ↵  Open     Esc  Close",
 		Typography = "Hint",
 		TextXAlignment = Enum.TextXAlignment.Center,
 		Position = UDim2.new(0, 8, 1, -FOOTER),
@@ -9020,6 +9074,52 @@ local Button = require(script.Parent.Parent.Components.Button)
 
 local Dialog = {}
 
+-- Scrollable modal shared by task and config views. Use native size inside the safe area.
+function Dialog.panel(popups, options)
+	local surface = PopupManager.surface(options.Width, {
+		Name = options.Name, AutomaticSize = Enum.AutomaticSize.None, ClipsDescendants = true,
+	})
+	local header = Factory.new("Frame", {
+		Size = UDim2.new(1, -24, 0, 54), Position = UDim2.fromOffset(12, 4),
+		BackgroundTransparency = 1, Parent = surface,
+	})
+	Factory.text({
+		Text = options.Title, Typography = "WindowTitle", Size = UDim2.new(1, -82, 0, 26),
+		Position = UDim2.fromOffset(0, 13), Parent = header,
+	})
+	local close = Button.make({ Text = "Close", Height = 44, Width = 72, Variant = "Ghost" })
+	close.Position, close.Parent = UDim2.new(1, -72, 0, 5), header
+
+	local footerHeight = if options.Footer then 58 else 0
+	local list = Factory.new("ScrollingFrame", {
+		Name = "Items", Position = UDim2.fromOffset(12, 60), Size = UDim2.new(1, -24, 1, -72 - footerHeight),
+		BackgroundTransparency = 1, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y, ScrollBarThickness = 4,
+		Theme = { ScrollBarImageColor3 = "Border" }, Parent = surface,
+	}, { Factory.list(7), Factory.padding(2, 6, 4, 0) })
+	local footer
+	if options.Footer then
+		footer = Factory.new("Frame", {
+			Name = "Footer", Position = UDim2.new(0, 12, 1, -50), Size = UDim2.new(1, -24, 0, 44),
+			BackgroundTransparency = 1, Parent = surface,
+		}, { Factory.list(6, true, { HorizontalAlignment = Enum.HorizontalAlignment.Right }) })
+	end
+	local popup = popups:open({
+		content = surface, modal = true, scale = 1, shadow = "Large",
+		group = options.Group, onClose = options.OnClose,
+		policy = { CloseOnOutsideClick = options.CloseOnOutsideClick, CloseOnEscape = options.CloseOnEscape },
+		place = function(p)
+			local room = p.layer.AbsoluteSize
+			local width = math.max(0, math.min(options.Width, room.X - 20))
+			local height = math.max(0, math.min(options.Height, room.Y - 20))
+			surface.Size = UDim2.fromOffset(width, height)
+			surface.Position = UDim2.fromOffset(math.floor((room.X - width) / 2), math.floor((room.Y - height) / 2))
+		end,
+	})
+	close.Activated:Connect(function() popup.close() end)
+	return popup, list, footer
+end
+
 export type Options = {
 	Title: string,
 	Content: string?,
@@ -9027,12 +9127,18 @@ export type Options = {
 	CancelText: string?,
 	Destructive: boolean?,
 	WindowLocal: boolean?,
+	Width: number?,
+	Group: string?,
+	CloseOnOutsideClick: boolean?,
+	CloseOnEscape: boolean?,
+	OnClose: (() -> ())?,
 	OnConfirm: (() -> ())?,
 	OnCancel: (() -> ())?,
 }
 
 function Dialog.confirm(popups, within: GuiObject, options: Options)
-	local surface = PopupManager.surface(360, { Name = "Dialog" })
+	local width = math.clamp(tonumber(options.Width) or 360, 260, 600)
+	local surface = PopupManager.surface(width, { Name = "Dialog" })
 	local layer, dimmer, place
 	local blocked = {}
 	if options.WindowLocal then
@@ -9053,7 +9159,7 @@ function Dialog.confirm(popups, within: GuiObject, options: Options)
 			{ Factory.new("UICorner", { CornerRadius = if corner then corner.CornerRadius else UDim.new(0, Theme.get("RadiusWindow")) }) })
 		-- The window already supplies UIScale; relative geometry follows movement and resizing.
 		surface.Size = UDim2.new(1, -24, 0, 0)
-		Factory.new("UISizeConstraint", { MaxSize = Vector2.new(360, math.huge), Parent = surface })
+		Factory.new("UISizeConstraint", { MaxSize = Vector2.new(width, math.huge), Parent = surface })
 		place = function()
 			surface.AnchorPoint = Vector2.new(0.5, 0.5)
 			surface.Position = UDim2.fromScale(0.5, 0.5)
@@ -9132,6 +9238,8 @@ function Dialog.confirm(popups, within: GuiObject, options: Options)
 		place = place,
 		shadow = "Large",
 		radius = 16,
+		group = options.Group,
+		policy = { CloseOnOutsideClick = options.CloseOnOutsideClick, CloseOnEscape = options.CloseOnEscape },
 		onClose = function()
 			if layer then
 				layer:Destroy()
@@ -9143,6 +9251,7 @@ function Dialog.confirm(popups, within: GuiObject, options: Options)
 				decided = true
 				Util.safeCall(options.OnCancel)
 			end
+			Util.safeCall(options.OnClose)
 		end,
 	})
 	return popup
@@ -12660,6 +12769,7 @@ function Page.new(window, options: Options)
 
 	self.ctx = setmetatable({
 		searchId = `page:{self.id}`,
+		layoutScope = `page:{#self.id}:{self.id}`,
 		searchPath = options.Title,
 		pageTitle = options.Title,
 		locate = function(target: GuiObject, after: (() -> ())?)
@@ -12787,36 +12897,35 @@ function Page:AddSection(options: Section.Options?)
 	return section
 end
 
-function Page:AddLog(options)
-	self.empty.Visible = false
-	self.order += 1
+local function addPageComponent(owner, ctor, options, kind, passWindow)
+	if owner.empty then owner.empty.Visible = false end
+	owner.order += 1
 	local opts = table.clone(options or {})
-	opts.LayoutOrder = self.order
-	return self.cleanup:add(LogComponent.new(self.ctx, self.content, opts))
+	opts.LayoutOrder = owner.order
+	local ctx = owner.ctx
+	local comp = owner.cleanup:add(ctor.new(if passWindow then owner.window else ctx, owner.content, opts))
+	if ctx.layoutEditor then
+		ctx.layoutEditor:register(ctx, ctx.layoutScope .. "/body", `component:{opts.Id or owner.order}`, comp, {
+			Kind = kind, Title = opts.Title, Editable = opts.LayoutEditable, Width = true, HeightTarget = comp.Instance,
+		})
+	end
+	return comp
+end
+
+function Page:AddLog(options)
+	return addPageComponent(self, LogComponent, options, "Log")
 end
 
 function Page:AddTable(options)
-	self.empty.Visible = false
-	self.order += 1
-	local opts = table.clone(options or {})
-	opts.LayoutOrder = self.order
-	return self.cleanup:add(TableComponent.new(self.ctx, self.content, opts))
+	return addPageComponent(self, TableComponent, options, "Table")
 end
 
 function Page:AddConfigManager(options)
-	self.empty.Visible = false
-	self.order += 1
-	local opts = table.clone(options or {})
-	opts.LayoutOrder = self.order
-	return self.cleanup:add(ConfigManager.new(self.window, self.content, opts))
+	return addPageComponent(self, ConfigManager, options, "Config Manager", true)
 end
 
 function Page:AddThemeManager(options)
-	self.empty.Visible = false
-	self.order += 1
-	local opts = table.clone(options or {})
-	opts.LayoutOrder = self.order
-	return self.cleanup:add(ThemeManager.new(self.window, self.content, opts))
+	return addPageComponent(self, ThemeManager, options, "Theme Manager", true)
 end
 
 -- Sub-Tabs inside a Page: sleek pill switcher bar with animated sliding highlight & slide/fade content swap.
@@ -13045,6 +13154,7 @@ function Page:AddSubTab(options: { Id: string?, Title: string, Icon: any?, Badge
 
 	subTab.ctx = setmetatable({
 		searchId = tostring(pageRef.ctx.searchId) .. "/subtab:" .. tostring(id),
+		layoutScope = `{pageRef.ctx.layoutScope}|subtab:{#id}:{id}`,
 		searchPath = tostring(pageRef.options.Title) .. " › " .. tostring(options.Title),
 		pageTitle = pageRef.options.Title,
 		locate = function(target: GuiObject, after: (() -> ())?)
@@ -13065,31 +13175,19 @@ function Page:AddSubTab(options: { Id: string?, Title: string, Icon: any?, Badge
 	end
 
 	function subTab:AddLog(logOpts)
-		self.order += 1
-		local o = table.clone(logOpts or {})
-		o.LayoutOrder = self.order
-		return pageRef.cleanup:add(LogComponent.new(self.ctx, self.content, o))
+		return addPageComponent(self, LogComponent, logOpts, "Log")
 	end
 
 	function subTab:AddTable(tblOpts)
-		self.order += 1
-		local o = table.clone(tblOpts or {})
-		o.LayoutOrder = self.order
-		return pageRef.cleanup:add(TableComponent.new(self.ctx, self.content, o))
+		return addPageComponent(self, TableComponent, tblOpts, "Table")
 	end
 
 	function subTab:AddConfigManager(cfgOpts)
-		self.order += 1
-		local o = table.clone(cfgOpts or {})
-		o.LayoutOrder = self.order
-		return pageRef.cleanup:add(ConfigManager.new(pageRef.window, self.content, o))
+		return addPageComponent(self, ConfigManager, cfgOpts, "Config Manager", true)
 	end
 
 	function subTab:AddThemeManager(thmOpts)
-		self.order += 1
-		local o = table.clone(thmOpts or {})
-		o.LayoutOrder = self.order
-		return pageRef.cleanup:add(ThemeManager.new(pageRef.window, self.content, o))
+		return addPageComponent(self, ThemeManager, thmOpts, "Theme Manager", true)
 	end
 
 	function subTab:Select()
@@ -13222,16 +13320,18 @@ local ThemeManager = require(Components.ThemeManager)
 
 local GRID_GAP = 10
 local MIN_TILE = 220
-local TILE_HEIGHT = 104
+local TILE_HEIGHT = if game:GetService("UserInputService").TouchEnabled then 128 else 104
 
 local Section = {}
 Section.__index = Section
 
 export type Options = {
+	Id: string?,
 	Title: string?,
 	Description: string?,
 	Layout: "List" | "Grid" | nil,
 	Columns: number?,
+	LayoutEditable: boolean?,
 }
 
 function Section.new(page, options: Options)
@@ -13345,6 +13445,12 @@ function Section.new(page, options: Options)
 		end
 	end
 
+	if self.ctx.layoutEditor then
+		self.layoutKey = self.ctx.layoutEditor:register(self.ctx, self.ctx.layoutScope .. "/body",
+			`section:{options.Id or page.order}`, self, {
+				Kind = "Section", Editable = options.LayoutEditable, Width = true, HeightTarget = self.Instance, Section = self,
+			})
+	end
 	return self
 end
 
@@ -13354,9 +13460,21 @@ function Section:_fitGrid()
 	if width <= 0 then
 		return
 	end
-	local columns = self.options.Columns or math.clamp(math.floor((width + GRID_GAP) / (MIN_TILE + GRID_GAP)), 1, 3)
-	local cell = math.floor((width - GRID_GAP * (columns - 1)) / columns)
-	self.gridLayout.CellSize = UDim2.fromOffset(cell, TILE_HEIGHT)
+	local gap = self.layoutGap or GRID_GAP
+	local fitting = math.clamp(math.floor((width + gap) / (MIN_TILE + gap)), 1, 3)
+	local columns = if self.layoutColumns then math.min(self.layoutColumns, fitting) else (self.options.Columns or fitting)
+	local cell = math.max(1, math.floor((width - gap * (columns - 1)) / columns))
+	self.gridLayout.CellPadding = UDim2.fromOffset(gap, gap)
+	self.gridLayout.CellSize = UDim2.fromOffset(cell, math.max(TILE_HEIGHT, self.layoutTileHeight or 0))
+end
+
+function Section:_applyLayoutSettings(columns, tileHeight, gap)
+	self.layoutColumns, self.layoutTileHeight, self.layoutGap = columns, tileHeight, gap
+	if self.grid then
+		self:_fitGrid()
+	else
+		self.container:FindFirstChildOfClass("UIListLayout").Padding = UDim.new(0, gap or 0)
+	end
 end
 
 -- Rebuilds row dividers so only visible neighbours are separated.
@@ -13364,13 +13482,14 @@ function Section:_refresh()
 	if self.grid then
 		return
 	end
-	local shown = 0
+	local first
 	for _, card in self.cards do
+		if not card.destroyed and card.Instance.Visible and (not first or card.Instance.LayoutOrder < first.Instance.LayoutOrder) then first = card end
+	end
+	for _, card in self.cards do
+		if card.destroyed then continue end
 		local line = card.Instance:FindFirstChild("RowDivider")
-		if card.visible then
-			shown += 1
-		end
-		if card.visible and shown > 1 then
+		if card.Instance.Visible and card ~= first then
 			if not line then
 				Factory.new("Frame", {
 					Name = "RowDivider",
@@ -13388,12 +13507,26 @@ function Section:_refresh()
 			line:Destroy()
 		end
 	end
-	self.container.Visible = shown > 0
+	self.container.Visible = first ~= nil
+end
+
+function Section:_registerCardLayout(card)
+	local editor = self.ctx.layoutEditor
+	if not editor or not self.layoutKey then return end
+	local opts = card.options
+	card.layoutKey = editor:register(self.ctx, self.layoutKey .. "/cards",
+		`card:{opts.Id or self.order}`, card, {
+			Kind = "Card", Parent = self.layoutKey, Editable = opts.LayoutEditable, Width = not self.grid,
+			GridItem = self.grid, HeightTarget = if self.grid then nil else card.header, HeightLabel = "Header height",
+			GridOwner = if card.compactDropdowns then card else nil,
+			GroupRefresh = function() self:_refresh() end,
+		})
 end
 
 function Section:AddCard(options): any
 	local card = Card.new(self, options)
 	table.insert(self.cards, card)
+	self:_registerCardLayout(card)
 	self:_refresh()
 	return card
 end
@@ -13401,6 +13534,7 @@ end
 function Section:AddToggleDropdownGroup(options): any
 	local group = Card.newDropdownGroup(self, options)
 	table.insert(self.cards, group)
+	self:_registerCardLayout(group)
 	self:_refresh()
 	return group
 end
@@ -13442,6 +13576,12 @@ function Section:_addStandalone(ctor, options, passWindow: boolean?)
 	end
 	local firstArg = if passWindow then self.page.window else self.ctx
 	local comp = self.cleanup:add(ctor.new(firstArg, self.Instance, opts))
+	if self.layoutKey then
+		self.ctx.layoutEditor:register(self.ctx, self.layoutKey .. "/components", `component:{opts.Id or self.order}`, comp, {
+			Kind = comp.Instance.Name, Parent = self.layoutKey, Editable = opts.LayoutEditable, Width = true,
+			HeightTarget = comp.Instance,
+		})
+	end
 	return comp
 end
 
@@ -13475,7 +13615,7 @@ end
 
 function Section:SetVisible(visible: boolean)
 	self.visible = visible
-	self.Instance.Visible = visible
+	self.Instance.Visible = visible and not self.layoutHidden
 end
 
 function Section:Destroy()
@@ -22224,6 +22364,8 @@ local Icons = require(Core.Icons)
 local Interact = require(Core.Interact)
 local Sound = require(Core.Sound)
 local Store = require(Core.Store)
+local Button = require(script.Parent.Button)
+local Dialog = require(script.Parent.Parent.Overlays.Dialog)
 
 local ConfigManager = {}
 ConfigManager.__index = ConfigManager
@@ -22370,6 +22512,38 @@ local function jsonDecode(str: string?): any
 	return if ok then tbl else nil
 end
 
+local function equalConfigValue(left, right): boolean
+	if left == right then return true end
+	if type(left) ~= "table" or type(right) ~= "table" then return false end
+	for key, value in left do
+		if not equalConfigValue(value, right[key]) then return false end
+	end
+	for key in right do
+		if left[key] == nil then return false end
+	end
+	return true
+end
+
+local function sortedPins(ids)
+	local sorted = table.clone(ids)
+	table.sort(sorted)
+	return sorted
+end
+
+local function configValueText(change, value)
+	if change.pins then
+		return if #value == 0 then "None" else table.concat(value, ", ")
+	end
+	if type(value) == "boolean" then return if value then "On" else "Off" end
+	if type(value) == "string" then return if value == "" then "(empty)" else value end
+	if type(value) == "table" then
+		if value.__color then return "#" .. value.__color end
+		if value.__enum then return value.name end
+		return jsonEncode(value) or "Unavailable"
+	end
+	return tostring(value)
+end
+
 -- Attach file-based Config Manager + Auto-Load backend methods onto a Window instance.
 function ConfigManager.attach(window)
 	local baseFolder = window.options.ConfigFolder or "MacUI/Configs"
@@ -22385,6 +22559,126 @@ function ConfigManager.attach(window)
 
 	local function configPath(name: string): string
 		return `{baseFolder}/{sanitizeName(name)}.json`
+	end
+
+	local function readConfig(name)
+		local clean = sanitizeName(name)
+		if clean == "" then return nil, "Config name cannot be empty" end
+		local raw = fsRead(configPath(clean))
+		if not raw then return nil, `Config "{clean}" not found` end
+		local decoded = jsonDecode(raw)
+		if type(decoded) ~= "table" then return nil, "Corrupted config file" end
+		return decoded, clean
+	end
+
+	local store = window.ctx.store
+	local function readValue(change)
+		if change.pins then return sortedPins(window:GetPinnedIds()) end
+		return Store.encode(store:get(change.id))
+	end
+
+	local function writeValue(change, encoded)
+		if change.pins then
+			window:RestorePinnedIds(encoded)
+		else
+			store:set(change.id, Store.decode(encoded))
+		end
+	end
+
+	local function planConfig(decoded, kind, name)
+		local flagLabels = { HideName = "Hide account name", HideAvatar = "Hide account avatar" }
+		for _, record in window.ctx.registry.order do
+			local entry = record.entry
+			if entry.flagId then
+				flagLabels[entry.flagId] = if entry.subtitle and entry.subtitle ~= ""
+					then `{entry.subtitle} › {entry.title}` else entry.title
+			end
+		end
+		local flags = if type(decoded.flags) == "table" then decoded.flags else decoded
+		-- The combined privacy flag controls both fields. Preview the individual effects,
+		-- including for older profiles that only saved the combined flag.
+		if type(flags.AutoCensorUser) == "boolean" and store:get("HideName") ~= nil and store:get("HideAvatar") ~= nil then
+			flags = table.clone(flags)
+			if flags.HideName == nil then flags.HideName = flags.AutoCensorUser end
+			if flags.HideAvatar == nil then flags.HideAvatar = flags.AutoCensorUser end
+			flags.AutoCensorUser = nil
+		end
+		local changes, skipped = {}, 0
+		for id, raw in flags do
+			local current = store:get(id)
+			local value = Store.decode(raw)
+			if current == nil or typeof(value) ~= typeof(current) then
+				skipped += 1
+				continue
+			end
+			local normalize = store.normalizers[id]
+			if normalize then
+				local ok, normalized = pcall(normalize, value)
+				if not ok then
+					skipped += 1
+					continue
+				end
+				value = normalized
+			end
+			local before, after = Store.encode(current), Store.encode(value)
+			if not equalConfigValue(before, after) then
+				table.insert(changes, { id = id, title = flagLabels[id] or id, before = before, after = after })
+			end
+		end
+		if type(decoded.pinned) == "table" then
+			local ids = {}
+			window:_visitPinnedConfigCards(decoded.pinned, function(card, pinned)
+				if pinned then table.insert(ids, card.options.Id or card.options.Title) end
+			end)
+			local change = { pins = true, title = "Pinned favorites", after = sortedPins(ids) }
+			change.before = readValue(change)
+			if not equalConfigValue(change.before, change.after) then table.insert(changes, change) end
+		end
+		table.sort(changes, function(a, b)
+			if a.title ~= b.title then return a.title < b.title end
+			return (a.id or "") < (b.id or "")
+		end)
+		return { changes = changes, skipped = skipped, kind = kind, name = name }
+	end
+
+	local function applyChanges(changes, report, staleHint)
+		if window.destroyed then return false, "The window was closed." end
+		if window._configApplying then return false, "Another config operation is already applying settings." end
+		window._configApplying = true
+		local applied = {}
+		local ok, failure = pcall(function()
+			for _, change in changes do
+				if not equalConfigValue(readValue(change), change.before) then
+					error(`"{change.title}" changed. {staleHint}`, 0)
+				end
+			end
+			for i, change in changes do
+				if window.destroyed then error("The window was closed.", 0) end
+				if report then report(i, #changes) end
+				local entry = table.clone(change)
+				entry.before = readValue(change)
+				table.insert(applied, entry)
+				writeValue(change, change.after)
+			end
+			if window.destroyed then error("The window was closed.", 0) end
+			for _, entry in applied do
+				entry.after = readValue(entry)
+			end
+		end)
+		if not ok then
+			local restored = not window.destroyed
+			if restored then
+				for i = #applied, 1, -1 do
+					local change = applied[i]
+					pcall(writeValue, change, change.before)
+					restored = equalConfigValue(readValue(change), change.before) and restored
+				end
+			end
+			window._configApplying = false
+			return false, if restored then tostring(failure) else `{failure} Previous values could not all be restored.`
+		end
+		window._configApplying = false
+		return true, applied
 	end
 
 	local function readMeta(): { mode: string, global: string?, games: { [string]: string } }
@@ -22407,6 +22701,18 @@ function ConfigManager.attach(window)
 	end
 
 	local placeKey = tostring(game.PlaceId or 0)
+
+	local layoutName = sanitizeName(window.options.LayoutId or window.brandTitle or "MacUI")
+	local layoutPath = `{baseFolder}/_layout_{placeKey}_{layoutName}.json`
+	function window:_loadLayout()
+		local decoded = jsonDecode(fsRead(layoutPath))
+		return if type(decoded) == "table" and decoded.version == 1 then decoded else nil
+	end
+
+	function window:_saveLayout(items, orders)
+		local raw = jsonEncode({ version = 1, items = items, orders = orders })
+		if raw then fsWrite(layoutPath, raw) end
+	end
 
 	function window:OnConfigChanged(fn: (string, string?) -> ()): () -> ()
 		table.insert(self._configListeners, fn)
@@ -22447,18 +22753,9 @@ function ConfigManager.attach(window)
 	end
 
 	function window:LoadConfig(name: string): (boolean, string?)
-		local clean = sanitizeName(name)
-		if clean == "" then
-			return false, "Config name cannot be empty"
-		end
-		local raw = fsRead(configPath(clean))
-		if not raw then
-			return false, `Config "{clean}" not found`
-		end
-		local decoded = jsonDecode(raw)
-		if type(decoded) ~= "table" then
-			return false, "Corrupted config file"
-		end
+		if self._configApplying then return false, "Another config operation is already applying settings." end
+		local decoded, clean = readConfig(name)
+		if not decoded then return false, clean end
 		local flags = if type(decoded.flags) == "table" then decoded.flags else decoded
 		self:ImportConfig(flags)
 		if type(decoded.pinned) == "table" and self.RestorePinnedIds then
@@ -22466,6 +22763,50 @@ function ConfigManager.attach(window)
 		end
 		notifyChange("load", clean)
 		return true, clean
+	end
+
+	function window:_previewConfig(name)
+		local decoded, clean = readConfig(name)
+		if not decoded then return nil, clean end
+		return planConfig(decoded, "load", clean)
+	end
+
+	function window:_previewConfigString(raw)
+		local decoded = jsonDecode(raw)
+		if type(decoded) ~= "table" then return nil, "Invalid JSON config string" end
+		return planConfig(decoded, "import")
+	end
+
+	function window:_applyConfigPreview(preview, selected, report)
+		local changes = {}
+		for i, change in preview.changes do
+			if selected[i] then table.insert(changes, change) end
+		end
+		if #changes == 0 then return false, "Select at least one change." end
+		local ok, result = applyChanges(changes, report, "Open a new preview before applying settings.")
+		if not ok then return false, result end
+		local previous = {}
+		for _, change in result do
+			if not equalConfigValue(change.before, change.after) then
+				table.insert(previous, {
+					id = change.id, pins = change.pins, title = change.title,
+					before = change.after, after = change.before,
+				})
+			end
+		end
+		if #previous > 0 then self._previousConfig = previous end
+		notifyChange(preview.kind, preview.name)
+		return true, #previous
+	end
+
+	function window:_restorePreviousConfig(report)
+		local previous = self._previousConfig
+		if not previous then return false, "No previous settings to restore." end
+		local ok, result = applyChanges(previous, report, "Restore would overwrite a more recent edit.")
+		if not ok then return false, result end
+		self._previousConfig = nil
+		notifyChange("restore", nil)
+		return true, #result
 	end
 
 	function window:DeleteConfig(name: string): boolean
@@ -22518,6 +22859,7 @@ function ConfigManager.attach(window)
 	end
 
 	function window:ResetConfig()
+		if self._configApplying then return false, "Another config operation is already applying settings." end
 		if self.ctx and self.ctx.store and self.ctx.store.resetAll then
 			self.ctx.store:resetAll()
 		end
@@ -22577,6 +22919,7 @@ function ConfigManager.attach(window)
 	end
 
 	function window:ImportConfigString(str: string): (boolean, string?)
+		if self._configApplying then return false, "Another config operation is already applying settings." end
 		local decoded = jsonDecode(str)
 		if type(decoded) ~= "table" then
 			return false, "Invalid JSON config string"
@@ -22589,6 +22932,106 @@ function ConfigManager.attach(window)
 end
 
 -- Built-in Config Manager Card UI
+function ConfigManager:_showPreview(preview, onApplied)
+	if self.destroyed then return end
+	local window = self.window
+	local popup, list, footer = Dialog.panel(window.popups, {
+		Name = "ConfigPreview", Title = if preview.name then `Review: {preview.name}` else "Review Imported Settings",
+		Width = 520, Height = 460, Footer = true, Group = "config-preview",
+		OnClose = function() self.previewPopup = nil end,
+	})
+	self.previewPopup = popup
+	local summary = if #preview.changes == 0 then "No settings would change." else "Choose the settings to apply."
+	if preview.skipped > 0 then
+		summary ..= ` {preview.skipped} unknown or invalid entries skipped.`
+	end
+	Factory.text({
+		Text = summary, Typography = "Description", TextWrapped = true, TextTruncate = Enum.TextTruncate.None,
+		Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = -1,
+		Theme = { TextColor3 = "TextSecondary" }, Parent = list,
+	})
+	if #preview.changes == 0 then return end
+
+	local selectAll, selectLabel = Button.make({ Text = "Deselect all", Height = 44, LayoutOrder = 1, Variant = "Ghost" })
+	local apply, applyLabel = Button.make({ Text = "Apply", Height = 44, LayoutOrder = 2, Variant = "Primary" })
+	selectAll.Parent, apply.Parent = footer, footer
+	local selected, marks = {}, {}
+	local function paint()
+		local count = 0
+		for i, mark in marks do
+			mark.Visible = selected[i]
+			if selected[i] then count += 1 end
+		end
+		apply.Interactable = count > 0
+		applyLabel.Text = `Apply ({count})`
+		selectLabel.Text = if count == #preview.changes then "Deselect all" else "Select all"
+	end
+	for i, change in preview.changes do
+		selected[i] = true
+		local row = Factory.button({
+			Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 0, LayoutOrder = i, Parent = list,
+			Theme = { BackgroundColor3 = "Surface" },
+		}, { Factory.corner("MD"), Factory.padding(10), Factory.list(4) })
+		local heading = Factory.new("Frame", {
+			Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Parent = row,
+		})
+		local checkbox = Factory.new("Frame", {
+			Size = UDim2.fromOffset(18, 18), Position = UDim2.fromOffset(0, 2),
+			Parent = heading, Theme = { BackgroundColor3 = "SurfaceActive" },
+		}, { Factory.corner("XS"), Factory.stroke("Border") })
+		marks[i] = Icons.create({ Icon = "check", Color = "Accent" }, 14, {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Parent = checkbox,
+		})
+		Factory.text({
+			Text = change.title, Typography = "Section", Position = UDim2.fromOffset(26, 0),
+			Size = UDim2.new(1, -26, 1, 0), Parent = heading,
+		})
+		for order, field in { { "Current", change.before }, { "New", change.after } } do
+			Factory.text({
+				Text = `{field[1]}   {configValueText(change, field[2])}`,
+				Typography = "Description", TextWrapped = true, TextTruncate = Enum.TextTruncate.None,
+				Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order,
+				Theme = { TextColor3 = if order == 1 then "TextSecondary" else "TextPrimary" }, Parent = row,
+			})
+		end
+		row.Activated:Connect(function()
+			selected[i] = not selected[i]
+			paint()
+		end)
+	end
+	selectAll.Activated:Connect(function()
+		local select = false
+		for _, value in selected do
+			if not value then select = true break end
+		end
+		for i in selected do selected[i] = select end
+		paint()
+	end)
+	apply.Activated:Connect(function()
+		popup.close()
+		window:RunTask({ Title = if preview.kind == "import" then "Import settings" else "Apply profile" }, function(work)
+			work:Update("Preparing settings…", 0)
+			local ok, count = window:_applyConfigPreview(preview, selected, function(i, total)
+				work:Update(`Applying {i} of {total}…`, (i - 1) / total)
+			end)
+			if not ok then
+				if not window.destroyed then
+					window:Notify({ Title = "Settings Could Not Be Applied", Content = count, Kind = "Warning" })
+				end
+				error(count, 0)
+			end
+			local message = `{count} changes applied.`
+			if not window.destroyed then
+				if onApplied and not self.destroyed then onApplied() end
+				window:Notify({ Title = "Settings Applied", Content = message, Kind = "Success" })
+			end
+			return message
+		end)
+	end)
+	paint()
+end
+
 function ConfigManager.new(window, parent: Instance, options)
 	options = options or {}
 	local glass = window.options.Acrylic == true
@@ -22815,7 +23258,8 @@ function ConfigManager.new(window, parent: Instance, options)
 		Parent = importWrap,
 		Theme = { TextColor3 = "TextPrimary", PlaceholderColor3 = "TextMuted" },
 	})
-	local applyImportBtn = makeActionBtn(importPanel, 2, "Apply", "check-small", "primary", false)
+	local applyImportBtn = makeActionBtn(importPanel, 2, "Review", "check-small", "primary", false)
+	local restoreBtn = makeActionBtn(root, 7, "Restore Previous Settings", "reset", "default", false)
 
 	local function refresh()
 		for _, r in ipairs(self.rows) do
@@ -22828,6 +23272,7 @@ function ConfigManager.new(window, parent: Instance, options)
 		local mode = window:GetAutoloadMode()
 		autoPillLabel.Text = if autoName then `Auto: {autoName} ({if mode == "Global" then "Global" else "Per Game"})` else "Auto-Load: Off"
 		modeBtnLabel.Text = if mode == "Global" then "Mode: Global" else "Mode: Per Game"
+		restoreBtn.Visible = window._previousConfig ~= nil
 
 		if self.selected and not table.find(list, self.selected) then
 			self.selected = list[1]
@@ -22921,12 +23366,18 @@ function ConfigManager.new(window, parent: Instance, options)
 			window:Notify({ Title = "Config", Content = "Select a config to load first.", Kind = "Warning" })
 			return
 		end
-		local ok, res = window:LoadConfig(target)
-		if ok then
-			window:Notify({ Title = "Config Loaded", Content = `Loaded "{res}".`, Kind = "Success" })
-		else
-			window:Notify({ Title = "Load Failed", Content = tostring(res), Kind = "Error" })
-		end
+		window:RunTask({ Title = `Read profile · {target}`, Retry = true, Cancelable = true }, function(work)
+			work:Update("Reading profile…")
+			local preview, message = window:_previewConfig(target)
+			if not work:BeginCommit() then return end
+			if not preview then
+				window:Notify({ Title = "Load Failed", Content = message, Kind = "Error" })
+				error(message, 0)
+			end
+			if self.destroyed or not window.visible or window.minimized then return "Profile read." end
+			self:_showPreview(preview)
+			return "Preview opened."
+		end)
 	end)
 
 	self.cleanup:connect(renameBtn.Activated, function()
@@ -23004,7 +23455,11 @@ function ConfigManager.new(window, parent: Instance, options)
 			Destructive = true,
 			WindowLocal = true,
 			OnConfirm = function()
-				window:ResetConfig()
+				local ok, message = window:ResetConfig()
+				if ok == false then
+					window:Notify({ Title = "Reset Failed", Content = message, Kind = "Warning" })
+					return
+				end
 				window:Notify({ Title = "Defaults Restored", Content = "All settings have been reset.", Kind = "Success" })
 			end,
 		})
@@ -23029,14 +23484,40 @@ function ConfigManager.new(window, parent: Instance, options)
 
 	self.cleanup:connect(applyImportBtn.Activated, function()
 		Sound.play("click")
-		local ok, msg = window:ImportConfigString(importBox.Text)
-		if ok then
-			importBox.Text = ""
-			importPanel.Visible = false
-			window:Notify({ Title = "Config Imported", Content = "Settings applied from JSON.", Kind = "Success" })
-		else
-			window:Notify({ Title = "Import Failed", Content = tostring(msg), Kind = "Error" })
-		end
+		local raw = importBox.Text
+		window:RunTask({ Title = "Read imported settings" }, function(work)
+			work:Update("Checking JSON…")
+			local preview, message = window:_previewConfigString(raw)
+			if not preview then
+				window:Notify({ Title = "Import Failed", Content = message, Kind = "Error" })
+				error(message, 0)
+			end
+			if self.destroyed or not window.visible or window.minimized then return "JSON checked." end
+			self:_showPreview(preview, function()
+				if importBox.Text == raw then
+					importBox.Text = ""
+					importPanel.Visible = false
+				end
+			end)
+			return "Preview opened."
+		end)
+	end)
+
+	self.cleanup:connect(restoreBtn.Activated, function()
+		window:RunTask({ Title = "Restore previous settings" }, function(work)
+			local ok, count = window:_restorePreviousConfig(function(i, total)
+				work:Update(`Restoring {i} of {total}…`, (i - 1) / total)
+			end)
+			local message = if ok then `{count} changes restored.` else count
+			if not window.destroyed then
+				window:Notify({
+					Title = if ok then "Previous Settings Restored" else "Restore Failed",
+					Content = message, Kind = if ok then "Success" else "Warning",
+				})
+			end
+			if not ok then error(message, 0) end
+			return message
+		end)
 	end)
 
 	self.cleanup:add(window:OnConfigChanged(function()
@@ -23048,6 +23529,8 @@ function ConfigManager.new(window, parent: Instance, options)
 end
 
 function ConfigManager:Destroy()
+	self.destroyed = true
+	if self.previewPopup then self.previewPopup.close() end
 	self.cleanup:clean()
 end
 
@@ -23851,6 +24334,648 @@ return ThemeManager
 
 end
 
+-- Overlays/LayoutEditor
+loaders[nodes["Overlays/LayoutEditor"]] = function(script, require)
+local Library = script.Parent.Parent
+local Factory = require(Library.Core.Factory)
+local Button = require(Library.Components.Button)
+local Dialog = require(script.Parent.Dialog)
+
+local LayoutEditor = {}
+LayoutEditor.__index = LayoutEditor
+
+local function bounded(value, low, high)
+	if type(value) ~= "number" or value ~= value then return nil end
+	return math.clamp(math.round(value), low, high)
+end
+
+function LayoutEditor.new(window)
+	local saved = window:_loadLayout() or {}
+	return setmetatable({
+		window = window, entries = {}, groups = {}, serial = 0,
+		items = if type(saved.items) == "table" then saved.items else {},
+		orders = if type(saved.orders) == "table" then saved.orders else {},
+	}, LayoutEditor)
+end
+
+function LayoutEditor:_save()
+	self.window:_saveLayout(self.items, self.orders)
+end
+
+function LayoutEditor:_style(entry)
+	local pref = self.items[entry.key]
+	return if type(pref) == "table" then pref else {}
+end
+
+function LayoutEditor:_arrange(group)
+	local defaults = table.clone(group.entries)
+	table.sort(defaults, function(a, b)
+		return if a.order == b.order then a.serial < b.serial else a.order < b.order
+	end)
+	local saved = self.orders[group.key]
+	local ranks, ranked = {}, {}
+	if type(saved) == "table" then
+		for rank, id in ipairs(saved) do
+			if type(id) == "string" then ranks[id] = rank end
+		end
+		for _, entry in defaults do
+			if ranks[entry.key] then table.insert(ranked, entry) end
+		end
+		table.sort(ranked, function(a, b) return ranks[a.key] < ranks[b.key] end)
+	end
+	if #ranked < 2 then
+		for _, entry in defaults do entry.root.LayoutOrder = entry.order end
+		group.visibleOrder = defaults
+	else
+		local used, lastOrder = 0, nil
+		group.visibleOrder = {}
+		for _, base in defaults do
+			local entry = base
+			if ranks[base.key] then
+				used += 1
+				entry = ranked[used]
+			end
+			local order = if lastOrder then math.max(base.order, lastOrder + 1) else base.order
+			entry.root.LayoutOrder = order
+			lastOrder = order
+			table.insert(group.visibleOrder, entry)
+		end
+	end
+	if group.refresh then group.refresh() end
+end
+
+function LayoutEditor:_apply(entry)
+	local pref = self:_style(entry)
+	local root, spec = entry.root, entry.spec
+	local hidden = pref.hidden == true
+	local width = if spec.Width then bounded(pref.width, 75, 100) else nil
+	if width or entry.sizedWidth then
+		local x = if width then UDim.new(width / 100, 0) else entry.originalWidth
+		local y = root.Size.Y
+		root.Size = UDim2.new(x.Scale, x.Offset, y.Scale, y.Offset)
+		entry.sizedWidth = width ~= nil
+	end
+
+	local height = if spec.HeightTarget then bounded(pref.height, 0, 220) or 0 else 0
+	local buttonWidth = if spec.Button then bounded(pref.buttonWidth, 0, 180) or 0 else 0
+	if height > 0 or buttonWidth > 0 then
+		if not entry.constraint then
+			local target = spec.HeightTarget
+			entry.constraint = target:FindFirstChildOfClass("UISizeConstraint")
+			if entry.constraint then
+				entry.constraintMin = entry.constraint.MinSize
+			else
+				entry.constraint = Factory.new("UISizeConstraint", { Parent = target })
+			end
+		end
+		local constraint = entry.constraint
+		local base = entry.constraintMin or Vector2.zero
+		constraint.MinSize = Vector2.new(
+			math.min(constraint.MaxSize.X, math.max(base.X, buttonWidth)),
+			math.min(constraint.MaxSize.Y, math.max(base.Y, height))
+		)
+	elseif entry.constraint then
+		if entry.constraintMin then
+			entry.constraint.MinSize = entry.constraintMin
+		else
+			entry.constraint:Destroy()
+		end
+		entry.constraint, entry.constraintMin = nil, nil
+	end
+
+	local container = spec.Section or spec.GridOwner
+	if container then
+		container:_applyLayoutSettings(
+			bounded(pref.columns, 1, 3), bounded(pref.tileHeight, 0, 240), bounded(pref.spacing, 0, 24)
+		)
+	end
+	if hidden ~= entry.hidden then
+		entry.hidden = hidden
+		local owner = entry.owner
+		if owner.SetVisible and owner.visible ~= nil then
+			owner.layoutHidden = hidden
+			owner:SetVisible(owner.visible)
+		else
+			root.Visible = not hidden and entry.originalVisible
+		end
+		if spec.OnVisibility then spec.OnVisibility() end
+	end
+end
+
+function LayoutEditor:register(ctx, groupId, id, owner, spec)
+	if not ctx.layoutScope or spec.Editable == false then return end
+	local root = owner.Instance
+	local base = `{groupId}/{#id}:{id}`
+	local key, suffix = base, 1
+	while self.entries[key] do
+		suffix += 1
+		key = `{base}~{suffix}`
+	end
+	local group = self.groups[groupId]
+	if not group then
+		group = { key = groupId, scope = ctx.layoutScope, entries = {}, refresh = spec.GroupRefresh }
+		self.groups[groupId] = group
+	end
+	self.serial += 1
+	local entry = {
+		key = key, owner = owner, root = root, spec = spec, group = group, serial = self.serial,
+		order = root.LayoutOrder, originalWidth = root.Size.X, originalVisible = root.Visible, hidden = false,
+	}
+	self.entries[key] = entry
+	table.insert(group.entries, entry)
+	entry.destroyConnection = root.Destroying:Connect(function()
+		self.entries[key] = nil
+		local index = table.find(group.entries, entry)
+		if index then table.remove(group.entries, index) end
+		if #group.entries == 0 then
+			self.groups[group.key] = nil
+		elseif not self.window.destroyed then
+			self:_arrange(group)
+		end
+	end)
+	self:_apply(entry)
+	self:_arrange(group)
+	return key
+end
+
+function LayoutEditor:_move(entry, amount)
+	if self.entries[entry.key] ~= entry then return end
+	local group = entry.group
+	local index = table.find(group.visibleOrder, entry)
+	if not index or not group.visibleOrder[index + amount] then return end
+	local ids = {}
+	for i, item in group.visibleOrder do ids[i] = item.key end
+	ids[index], ids[index + amount] = ids[index + amount], ids[index]
+	self.orders[group.key] = ids
+	self:_arrange(group)
+	self:_save()
+end
+
+function LayoutEditor:_set(entry, field, value)
+	if self.entries[entry.key] ~= entry then return end
+	local pref = self:_style(entry)
+	pref[field] = value
+	self.items[entry.key] = if next(pref) then pref else nil
+	self:_apply(entry)
+	self:_save()
+end
+
+function LayoutEditor:_reset(scope, entry)
+	if entry then
+		if self.entries[entry.key] ~= entry then return end
+		self.items[entry.key] = nil
+		local ids = self.orders[entry.group.key]
+		if type(ids) == "table" then
+			local index = table.find(ids, entry.key)
+			if index then table.remove(ids, index) end
+			if #ids < 2 then self.orders[entry.group.key] = nil end
+		end
+		self:_apply(entry)
+		self:_arrange(entry.group)
+	else
+		for key in self.items do
+			for id in scope do
+				if string.sub(key, 1, #id + 1) == id .. "/" then self.items[key] = nil end
+			end
+		end
+		for key in self.orders do
+			for id in scope do
+				if string.sub(key, 1, #id + 1) == id .. "/" then self.orders[key] = nil end
+			end
+		end
+		for _, item in self.entries do
+			if scope[item.group.scope] then self:_apply(item) end
+		end
+		for _, group in self.groups do
+			if scope[group.scope] then self:_arrange(group) end
+		end
+	end
+	self:_save()
+end
+
+local function entryTitle(entry)
+	local owner = entry.owner
+	local options = owner.options or {}
+	return options.Label or options.Title or entry.spec.Title or entry.root.Name
+end
+
+function LayoutEditor:open()
+	if self.popup then return end
+	local window = self.window
+	local page = window.current
+	if not page then
+		window:Notify({ Title = "Edit Layout", Content = "Open a page to edit its layout." })
+		return
+	end
+	local scope = { [page.ctx.layoutScope] = true }
+	if page.activeSubTab then scope[page.activeSubTab.ctx.layoutScope] = true end
+	local popup, list, footer = Dialog.panel(window.popups, {
+		Name = "LayoutEditor", Title = "Edit Layout", Width = 470, Height = 490, Footer = true,
+		Group = "layout-editor", OnClose = function() self.popup = nil end,
+	})
+	self.popup = popup
+	local back = Button.make({ Text = "Back", Height = 44, Variant = "Ghost", LayoutOrder = 1 })
+	local reset, resetLabel = Button.make({ Text = "Reset page", Height = 44, LayoutOrder = 2 })
+	back.Parent, reset.Parent = footer, footer
+
+	local selected, draw
+	local rows = {}
+	local function add(root)
+		root.LayoutOrder, root.Parent = #rows + 1, list
+		table.insert(rows, root)
+		return root
+	end
+	local function line(text, size, secondary)
+		return add(Factory.text({
+			Text = text, Size = UDim2.new(1, 0, 0, size), TextWrapped = true,
+			Typography = if secondary then "Description" else "Feature",
+			Theme = { TextColor3 = if secondary then "TextSecondary" else "TextPrimary" },
+		}))
+	end
+	local function stepper(label, values, current, format, onStep)
+		local root = add(Factory.new("Frame", {
+			Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1,
+		}, { Factory.list(6, true) }))
+		Factory.text({
+			Text = label, Size = UDim2.fromOffset(0, 44), Parent = root, LayoutOrder = 1,
+		}, { Factory.fill() })
+		local index = 1
+		while index < #values and values[index] < current do index += 1 end
+		local less = Button.make({ Text = "−", Width = 44, Height = 44, LayoutOrder = 2 })
+		less.Interactable, less.Parent = index > 1, root
+		Factory.text({
+			Text = format(current), TextXAlignment = Enum.TextXAlignment.Center,
+			Size = UDim2.fromOffset(66, 44), Parent = root, LayoutOrder = 3,
+		})
+		local more = Button.make({ Text = "+", Width = 44, Height = 44, LayoutOrder = 4 })
+		more.Interactable, more.Parent = index < #values, root
+		less.Activated:Connect(function() if index > 1 then onStep(values[index - 1]) end end)
+		more.Activated:Connect(function() if index < #values then onStep(values[index + 1]) end end)
+	end
+	local function defaultOrPx(value)
+		return if value == 0 then "Default" else `{value} px`
+	end
+
+	draw = function()
+		for _, row in rows do row:Destroy() end
+		table.clear(rows)
+		if selected and self.entries[selected.key] ~= selected then selected = nil end
+		back.Visible = selected ~= nil
+		resetLabel.Text = if selected then "Reset element" else "Reset page"
+		if selected then
+			local entry, spec = selected, selected.spec
+			local pref = self:_style(entry)
+			line(entryTitle(entry), 24, false)
+			local group = entry.group.visibleOrder
+			local position = table.find(group, entry) or 1
+			if #group > 1 then
+				local orderRow = add(Factory.new("Frame", {
+					Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1,
+				}, { Factory.list(6, true) }))
+				for i, action in { { "Move up", -1, position > 1 }, { "Move down", 1, position < #group } } do
+					local button = Button.make({ Text = action[1], Height = 44, LayoutOrder = i })
+					button.Interactable, button.Parent = action[3], orderRow
+					button.Activated:Connect(function() self:_move(entry, action[2]); draw() end)
+				end
+			end
+			local visible = add(Button.make({ Text = if pref.hidden then "Show element" else "Hide element", Height = 44 }))
+			visible.Activated:Connect(function() self:_set(entry, "hidden", if not pref.hidden then true else nil); draw() end)
+			local function change(field, default)
+				return function(value)
+					self:_set(entry, field, if value == default then nil else value)
+					draw()
+				end
+			end
+			if spec.Width then
+				stepper("Width", { 75, 80, 85, 90, 95, 100 }, bounded(pref.width, 75, 100) or 100,
+					function(value) return `{value}%` end, change("width", 100))
+			end
+			if spec.HeightTarget then
+				stepper(spec.HeightLabel or "Minimum height", { 0, 44, 56, 72, 88, 108, 132, 160, 200 },
+					bounded(pref.height, 0, 220) or 0, defaultOrPx, change("height", 0))
+			end
+			if spec.Button then
+				stepper("Button width", { 0, 64, 88, 112, 136, 160, 180 },
+					bounded(pref.buttonWidth, 0, 180) or 0, defaultOrPx, change("buttonWidth", 0))
+			end
+			if spec.GridItem then
+				line("Set tile dimensions from the parent grid.", 36, true)
+			end
+			if spec.Section or spec.GridOwner then
+				stepper(if spec.Section then "Card spacing" else "Control spacing", { -1, 0, 4, 8, 12, 16, 20, 24 },
+					bounded(pref.spacing, 0, 24) or -1,
+					function(value) return if value == -1 then "Default" else `{value} px` end, change("spacing", -1))
+				if spec.GridOwner or spec.Section.grid then
+					stepper("Grid columns", { 0, 1, 2, 3 }, bounded(pref.columns, 1, 3) or 0,
+						function(value) return if value == 0 then "Auto" else tostring(value) end, change("columns", 0))
+					local heights = if spec.GridOwner then { 0, 64, 80, 96, 112, 128, 152, 176, 200 }
+						else { 0, 128, 152, 176, 200, 224, 240 }
+					stepper("Tile height", heights, bounded(pref.tileHeight, 0, 240) or 0,
+						defaultOrPx, change("tileHeight", 0))
+				end
+			end
+			return
+		end
+
+		local children = {}
+		for _, entry in self.entries do
+			if not scope[entry.group.scope] then continue end
+			local parent = entry.spec.Parent or ""
+			children[parent] = children[parent] or {}
+			table.insert(children[parent], entry)
+		end
+		local function addChildren(parent, depth)
+			local entries = children[parent] or {}
+			table.sort(entries, function(a, b)
+				if a.group.scope ~= b.group.scope then return a.group.scope < b.group.scope end
+				if a.root.LayoutOrder ~= b.root.LayoutOrder then return a.root.LayoutOrder < b.root.LayoutOrder end
+				return a.serial < b.serial
+			end)
+			for _, entry in entries do
+				local indent = math.min(depth, 3) * 12
+				local row = add(Factory.button({
+					Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 0,
+					Theme = { BackgroundColor3 = "Surface" },
+				}, { Factory.corner("MD") }))
+				Factory.text({
+					Text = entryTitle(entry), Size = UDim2.new(1, -24 - indent, 0, 21),
+					Position = UDim2.fromOffset(10 + indent, 4), Parent = row,
+				})
+				Factory.text({
+					Text = entry.spec.Kind .. (if entry.hidden then " · Hidden" else ""), Typography = "Hint",
+					Size = UDim2.new(1, -24 - indent, 0, 16), Position = UDim2.fromOffset(10 + indent, 25),
+					Theme = { TextColor3 = "TextSecondary" }, Parent = row,
+				})
+				row.Activated:Connect(function()
+					selected, list.CanvasPosition = entry, Vector2.zero
+					draw()
+				end)
+				addChildren(entry.key, depth + 1)
+			end
+		end
+		addChildren("", 0)
+		reset.Interactable = #rows > 0
+		if #rows == 0 then line("No editable elements on this page.", 34, true) end
+	end
+	back.Activated:Connect(function()
+		selected, list.CanvasPosition = nil, Vector2.zero
+		draw()
+	end)
+	reset.Activated:Connect(function()
+		if selected then
+			self:_reset(scope, selected)
+			draw()
+			return
+		end
+		window:Confirm({
+			Title = "Reset this page's layout?", Content = "Restore the original sizes, order, and visibility.",
+			ConfirmText = "Reset layout", OnConfirm = function()
+				self:_reset(scope)
+				if popup.open then draw() end
+			end,
+		})
+	end)
+	draw()
+end
+
+function LayoutEditor:Destroy()
+	if self.popup then self.popup.close() end
+	for _, entry in self.entries do entry.destroyConnection:Disconnect() end
+	table.clear(self.entries)
+	table.clear(self.groups)
+end
+
+return LayoutEditor
+
+end
+
+-- Overlays/Tasks
+loaders[nodes["Overlays/Tasks"]] = function(script, require)
+local Library = script.Parent.Parent
+local Factory = require(Library.Core.Factory)
+local Theme = require(Library.Core.Theme)
+local Button = require(Library.Components.Button)
+local Progress = require(Library.Components.Display).Progress
+local Dialog = require(script.Parent.Dialog)
+
+local Tasks = {}
+Tasks.__index = Tasks
+
+export type Options = { Title: string, Cancelable: boolean?, Retry: boolean? }
+export type Context = {
+	Update: (Context, string, number?) -> (),
+	IsCancelled: (Context) -> boolean,
+	BeginCommit: (Context) -> boolean,
+}
+
+local STATES = {
+	Running = { Label = "Running", Color = "Accent" },
+	Cancelling = { Label = "Cancelling…", Color = "Warning" },
+	Succeeded = { Label = "Completed", Color = "Success" },
+	Failed = { Label = "Failed", Color = "Danger" },
+	Cancelled = { Label = "Cancelled", Color = "TextSecondary" },
+}
+local HISTORY_LIMIT = 24
+
+local function isRunning(record)
+	return record.state == "Running" or record.state == "Cancelling"
+end
+
+function Tasks.new(window)
+	return setmetatable({ window = window, records = {}, rows = {} }, Tasks)
+end
+
+function Tasks:_changed()
+	if self.destroyed then return end
+	local active, failed, completed, current = 0, 0, 0, nil
+	for i = #self.records, 1, -1 do
+		local record = self.records[i]
+		if isRunning(record) then
+			active += 1
+			current = record
+		else
+			completed += 1
+			if completed > HISTORY_LIMIT then
+				table.remove(self.records, i)
+				local row = self.rows[record]
+				if row then
+					row.progress:Destroy()
+					row.root:Destroy()
+					self.rows[record] = nil
+				end
+			elseif record.state == "Failed" then
+				failed += 1
+			end
+		end
+	end
+	if self.badge then
+		self.badge.Text = if active > 9 then "9+" elseif active > 0 then tostring(active) else "!"
+		self.badge.Visible = active > 0 or failed > 0
+		Theme.bind(self.badge, { BackgroundColor3 = if active > 0 then "Accent" else "Danger" })
+	end
+	local island = self.window.island
+	if island then
+		local text = if active > 0 then `{active} running` elseif failed > 0 then `{failed} failed` else nil
+		if active == 1 and current and current.progress ~= nil then
+			text = `1 running · {math.round(current.progress * 100)}%`
+		end
+		if not text then
+			if self.islandStatus then self.islandStatus:Remove() end
+			self.islandStatus = nil
+		elseif not self.islandStatus or not self.islandStatus.alive then
+			self.islandStatus = island:addStatus({
+				Id = "_macuiTasks", Title = "Tasks", Value = text, Kind = if active > 0 then "Accent" else "Warning",
+				PinToHome = false, ShowInCompact = true,
+			})
+		elseif self.islandStatus:GetValue() ~= text then
+			self.islandStatus:SetValue(text, if active > 0 then "Accent" else "Warning")
+		end
+	end
+	if self.popup then self:_render() end
+end
+
+function Tasks:_start(record)
+	record.state, record.stage, record.progress, record.message = "Running", "Starting…", nil, nil
+	record.canCancel = record.options.Cancelable == true
+	local owner = self
+	local context = {}
+	function context:IsCancelled()
+		return owner.destroyed or record.context ~= self or record.state == "Cancelling"
+	end
+	function context:Update(stage, progress)
+		if owner.destroyed or record.state ~= "Running" or record.context ~= self then return end
+		assert(type(stage) == "string" and stage ~= "", "A task stage must be a non-empty string")
+		assert(progress == nil or (type(progress) == "number" and progress == progress
+			and progress >= 0 and progress <= 1), "Task progress must be between 0 and 1")
+		record.stage, record.progress = stage, progress
+		owner:_changed()
+	end
+	function context:BeginCommit()
+		if record.context ~= self or record.state ~= "Running" or owner.destroyed then return false end
+		record.canCancel = false
+		owner:_changed()
+		return true
+	end
+	record.context = context
+	self:_changed()
+	task.defer(function()
+		if self.destroyed then return end
+		local ok, result
+		if not context:IsCancelled() then ok, result = pcall(record.work, context) end
+		if self.destroyed then return end
+		if context:IsCancelled() then
+			record.state, record.message = "Cancelled", "The task was cancelled."
+		elseif ok then
+			record.state, record.message = "Succeeded", if type(result) == "string" then result else "Done."
+		else
+			record.state, record.message = "Failed", tostring(result)
+		end
+		record.context, record.canCancel = nil, false
+		if record.state ~= "Failed" or not record.options.Retry then record.work = nil end
+		self:_changed()
+	end)
+end
+
+function Tasks:run(options: Options, work: (Context) -> string?)
+	assert(type(options.Title) == "string" and options.Title ~= "", "Tasks need a title")
+	assert(type(work) == "function", "Tasks need a callback")
+	if self.destroyed then return end
+	local record = { options = table.clone(options), work = work }
+	table.insert(self.records, record)
+	self:_start(record)
+end
+
+function Tasks:_row(record)
+	local root = Factory.new("Frame", {
+		Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		Parent = self.list, Theme = { BackgroundColor3 = "Surface" },
+	}, { Factory.corner("MD"), Factory.padding(10), Factory.list(5) })
+	Factory.text({
+		Text = record.options.Title, Typography = "Feature", Size = UDim2.new(1, 0, 0, 20), Parent = root,
+	})
+	local state = Factory.text({
+		Typography = "Description", Size = UDim2.new(1, 0, 0, 17), LayoutOrder = 1, Parent = root,
+	})
+	local detail = Factory.text({
+		TextWrapped = true, TextTruncate = Enum.TextTruncate.None, Typography = "Description",
+		Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2,
+		Theme = { TextColor3 = "TextSecondary" }, Parent = root,
+	})
+	local progress = Progress.new(self.window.ctx, root, { Title = "", Width = 72, LayoutOrder = 3, Value = 0 })
+	local action, actionLabel = Button.make({ Text = "Cancel", Height = 36, Width = 96, Variant = "Secondary", LayoutOrder = 4 })
+	action.Parent = root
+	action.Activated:Connect(function()
+		if record.state == "Running" and record.canCancel then
+			record.state, record.canCancel = "Cancelling", false
+			self:_changed()
+		elseif record.state == "Failed" and record.work then
+			self:_start(record)
+		end
+	end)
+	return { root = root, state = state, detail = detail, progress = progress, progressValue = 0,
+		action = action, actionLabel = actionLabel }
+end
+
+function Tasks:_render()
+	self.empty.Visible = #self.records == 0
+	local order = 0
+	for _, running in { true, false } do
+		for i = #self.records, 1, -1 do
+			local record = self.records[i]
+			if isRunning(record) ~= running then continue end
+			order += 1
+			local row = self.rows[record] or self:_row(record)
+			self.rows[record] = row
+			local status = STATES[record.state]
+			row.root.LayoutOrder = order
+			row.state.Text = status.Label
+			Theme.bind(row.state, { TextColor3 = status.Color })
+			row.detail.Visible = not running
+			row.detail.Text = record.message or ""
+			row.progress.Instance.Visible = running
+			row.progress.titleLabel.Text = record.stage
+			local progress = if running then record.progress else 0
+			if row.progressValue ~= progress then
+				row.progressValue = progress
+				row.progress:SetValue(progress)
+			end
+			row.action.Visible = record.canCancel or (record.state == "Failed" and record.work ~= nil)
+			row.actionLabel.Text = if record.state == "Failed" then "Retry" else "Cancel"
+		end
+	end
+end
+
+function Tasks:open()
+	if self.destroyed or self.popup then return end
+	self.popup, self.list = Dialog.panel(self.window.popups, {
+		Name = "TasksPanel", Title = "Tasks", Width = 420, Height = 400, Group = "tasks",
+		OnClose = function()
+			for _, row in self.rows do
+				row.progress:SetValue(0)
+				row.progress:Destroy()
+			end
+			table.clear(self.rows)
+			self.popup, self.list, self.empty = nil, nil, nil
+		end,
+	})
+	self.empty = Factory.text({
+		Text = "No tasks yet", Size = UDim2.new(1, 0, 0, 44), TextXAlignment = Enum.TextXAlignment.Center,
+		Theme = { TextColor3 = "TextSecondary" }, Parent = self.list,
+	})
+	self:_render()
+end
+
+function Tasks:Destroy()
+	self.destroyed = true
+	if self.popup then self.popup.close() end
+	if self.islandStatus then self.islandStatus:Remove() end
+	table.clear(self.records)
+end
+
+return Tasks
+
+end
+
 -- Window/Window
 loaders[nodes["Window/Window"]] = function(script, require)
 local Players = game:GetService("Players")
@@ -23875,11 +25000,15 @@ local PopupManager = require(Library.Overlays.PopupManager)
 local Notifications = require(Library.Overlays.Notifications)
 local CommandPalette = require(Library.Overlays.CommandPalette)
 local Dialog = require(Library.Overlays.Dialog)
+local Tasks = require(Library.Overlays.Tasks)
+local LayoutEditor = require(Library.Overlays.LayoutEditor)
 local Backdrop = require(Library.Overlays.Backdrop)
 local Gate = require(Library.Overlays.Gate)
 local Intro = require(Library.Overlays.Intro)
 local ConfigManager = require(Library.Components.ConfigManager)
 local ThemeManager = require(Library.Components.ThemeManager)
+local TableComponent = require(Library.Components.Table)
+local Button = require(Library.Components.Button)
 local DynamicIsland = require(Library.Overlays.DynamicIsland)
 local Display = require(Library.Components.Display)
 local Sidebar = require(script.Parent.Sidebar)
@@ -23937,6 +25066,7 @@ export type Options = {
 	BackgroundTransparency: number?,
 	ReducedMotion: boolean?,
 	Persistence: Store.Adapter?,
+	LayoutId: string?,
 	SearchPlaceholder: string?,
 	PalettePreserveQuery: boolean?,
 	Parent: Instance?,
@@ -24082,6 +25212,9 @@ function Window.new(options: Options)
 		notify = function(n)
 			return self:Notify(n)
 		end,
+		runTask = function(taskOptions, work)
+			self:RunTask(taskOptions, work)
+		end,
 		pinStatus = function(statusOpts)
 			return self:AddIslandStatus(statusOpts)
 		end,
@@ -24101,6 +25234,8 @@ function Window.new(options: Options)
 	self.Flags = store.values
 
 	ConfigManager.attach(self)
+	self.layoutEditor = self.cleanup:add(LayoutEditor.new(self))
+	self.ctx.layoutEditor = self.layoutEditor
 	ThemeManager.attach(self)
 	self.backdrop = self.cleanup:add(Backdrop.new(self, {
 		Enabled = options.Backdrop == true or (options.BackdropDim ~= nil and options.BackdropDim > 0),
@@ -24120,6 +25255,18 @@ function Window.new(options: Options)
 			MaxPinned = options.IslandMaxPinned,
 		}))
 	end
+	self.tasks = self.cleanup:add(Tasks.new(self))
+	local tasksButton = self:AddHeaderAction({
+		Icon = "list-checks", Tooltip = "Tasks", Callback = function() self:OpenTasks() end,
+	})
+	tasksButton.Name = "OpenTasks"
+	tasksButton.LayoutOrder = 99
+	self.tasks.badge = Factory.text({
+		Name = "TaskCount", Size = UDim2.fromOffset(16, 14), Position = UDim2.new(1, -14, 0, -1),
+		Typography = "Hint", TextSize = 10, TextXAlignment = Enum.TextXAlignment.Center,
+		BackgroundTransparency = 0, Interactable = false, Visible = false, Parent = tasksButton,
+		Theme = { TextColor3 = "OnAccent", BackgroundColor3 = "Accent" },
+	}, { Factory.round() })
 	self.palette = self.cleanup:add(CommandPalette.new(self))
 	self:_bindInput()
 
@@ -24500,17 +25647,21 @@ function Window:_toggleOptions()
 	Factory.padding(4).Parent = menu
 	Factory.list(2).Parent = menu
 
-	local function optionRow(name: string, label: string, order: number, getChecked: (any) -> boolean, onToggle: () -> ())
-		local row = Factory.button({ Name = name, Size = UDim2.fromOffset(204, 32), LayoutOrder = order, Parent = menu,
+	local function optionRow(name: string, label: string, order: number, getChecked: ((any) -> boolean)?, onToggle: () -> ())
+		local row = Factory.button({ Name = name, Size = UDim2.fromOffset(204, if getChecked then 32 else 44), LayoutOrder = order, Parent = menu,
 			Theme = { BackgroundColor3 = "SurfaceHover" } }, { Factory.corner("SM") })
-		local check = Icons.create("check", 16, { Position = UDim2.fromOffset(8, 8), Parent = row })
+		local icon = Icons.create(if getChecked then "check" else "three-sliders-horizontal", 16, {
+			AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Parent = row,
+		})
 		Factory.text({ Text = label, Position = UDim2.fromOffset(32, 0),
 			Size = UDim2.new(1, -40, 1, 0), Parent = row })
-		cleanup:add(self:ObserveAccount(function(data)
-			local checked = getChecked(data)
-			check.Visible = checked
-			row:SetAttribute("Checked", checked)
-		end))
+		if getChecked then
+			cleanup:add(self:ObserveAccount(function(data)
+				local checked = getChecked(data)
+				icon.Visible = checked
+				row:SetAttribute("Checked", checked)
+			end))
+		end
 		cleanup:connect(row.MouseEnter, function()
 			Animations.tween(row, { BackgroundTransparency = 0 }, Theme.Motion.Hover)
 		end)
@@ -24528,6 +25679,10 @@ function Window:_toggleOptions()
 	end)
 	optionRow("HideAvatar", "Hide Avatar", 3, function(data) return data.hideAvatar end, function()
 		self:SetHideAvatar(not self:GetAccountPresentation().hideAvatar)
+	end)
+	optionRow("EditLayout", "Edit Layout", 4, nil, function()
+		if self.optionsPopup then self.optionsPopup.close() end
+		self:OpenLayoutEditor()
 	end)
 
 	self.optionsPopup = self.popups:open({ content = menu, anchor = self.optionsButton, align = "right",
@@ -25721,7 +26876,7 @@ function Window:GetPinnedIds(): { string }
 	return out
 end
 
-function Window:RestorePinnedIds(ids: { string })
+function Window:_visitPinnedConfigCards(ids: { string }, visit)
 	if type(ids) ~= "table" then return end
 	local want = {}
 	for _, id in ipairs(ids) do want[string.lower(tostring(id))] = true end
@@ -25731,10 +26886,16 @@ function Window:RestorePinnedIds(ids: { string })
 				local cid = string.lower(tostring(card.options.Id or ""))
 				local ctitle = string.lower(tostring(card.options.Title or ""))
 				local match = (cid ~= "" and want[cid]) or (ctitle ~= "" and want[ctitle])
-				self:SetCardPinned(card, match == true)
+				visit(card, match == true)
 			end
 		end
 	end
+end
+
+function Window:RestorePinnedIds(ids: { string })
+	self:_visitPinnedConfigCards(ids, function(card, pinned)
+		self:SetCardPinned(card, pinned)
+	end)
 end
 
 -- Dynamic Island & Home Status API
@@ -25909,8 +27070,123 @@ function Window:Confirm(options: Dialog.Options)
 	return Dialog.confirm(self.popups, self.frame, options)
 end
 
+export type PopupOptions = {
+	Kind: ("Table" | "Confirm" | "Message" | "Custom")?,
+	Title: string,
+	Content: string?,
+	Width: number?,
+	Height: number?,
+	Group: string?,
+	CloseOnOutsideClick: boolean?,
+	CloseOnEscape: boolean?,
+	Table: { [string]: any }?,
+	Tables: { { [string]: any } }?,
+	Buttons: { { Text: string, Variant: string?, CloseOnClick: boolean?, Callback: (() -> ())? } }?,
+	Build: ((GuiObject, any) -> any)?,
+	OnClose: (() -> ())?,
+	ConfirmText: string?,
+	CancelText: string?,
+	Destructive: boolean?,
+	WindowLocal: boolean?,
+	OnConfirm: (() -> ())?,
+	OnCancel: (() -> ())?,
+}
+
+-- Opens a reusable modal. Table controls can be updated through handle.Tables.
+-- Custom builders receive the body and handle, and can return a cleanup task.
+function Window:OpenPopup(options: PopupOptions)
+	assert(type(options) == "table", "OpenPopup expects an options table")
+	if self.destroyed then return nil end
+	local kind = options.Kind or (if options.Table or options.Tables then "Table" elseif options.Build then "Custom" else "Message")
+	assert(kind == "Confirm" or kind == "Message" or kind == "Table" or kind == "Custom", "Unsupported popup kind")
+	if kind == "Confirm" then
+		local props = table.clone(options)
+		props.Title = options.Title or "Confirm"
+		local popup = self:Confirm(props)
+		return {
+			Close = popup.close,
+			IsOpen = function() return popup.open end,
+		}
+	end
+	assert(kind ~= "Table" or options.Table or options.Tables, "Table popup requires Table or Tables")
+	assert(kind ~= "Custom" or type(options.Build) == "function", "Custom popup requires Build")
+
+	local cleanup = Cleanup.new()
+	local hasTables = options.Table ~= nil or options.Tables ~= nil
+	local popup, body = Dialog.panel(self.popups, {
+		Name = "WindowPopup",
+		Title = options.Title or "Details",
+		Width = math.clamp(tonumber(options.Width) or (hasTables and 780 or 420), 260, 1200),
+		Height = math.clamp(tonumber(options.Height) or (hasTables and 600 or 260), 160, 1000),
+		Group = options.Group,
+		CloseOnOutsideClick = options.CloseOnOutsideClick,
+		CloseOnEscape = options.CloseOnEscape,
+		OnClose = function()
+			cleanup:clean()
+			Util.safeCall(options.OnClose)
+		end,
+	})
+	local handle = {
+		Close = popup.close,
+		IsOpen = function() return popup.open end,
+		Body = body,
+		Tables = {},
+	}
+	local ok, err = pcall(function()
+		if options.Content and options.Content ~= "" then
+			Factory.text({
+				Text = options.Content, TextWrapped = true, TextTruncate = Enum.TextTruncate.None,
+				Size = UDim2.fromScale(1, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1, Parent = body,
+				Theme = { TextColor3 = "TextSecondary" },
+			})
+		end
+		local tables = options.Tables or (options.Table and { options.Table }) or {}
+		for index, specification in ipairs(tables) do
+			local config = table.clone(specification)
+			config.LayoutOrder = index + 1
+			table.insert(handle.Tables, cleanup:add(TableComponent.new(self.ctx, body, config)))
+		end
+		if options.Build then
+			local dispose = options.Build(body, handle)
+			if dispose ~= nil then
+				cleanup:add(dispose)
+				if not popup.open then cleanup:clean() end
+			end
+		end
+		if not popup.open then return end
+		for index, action in ipairs(options.Buttons or {}) do
+			local button = Button.make({ Text = action.Text, Variant = action.Variant or "Ghost", Height = 40 })
+			button.Size = UDim2.new(1, 0, 0, 40)
+			button.LayoutOrder = #tables + index + 2
+			button.Parent = body
+			cleanup:connect(button.Activated, function()
+				if action.CloseOnClick ~= false then popup.close() end
+				Util.safeCall(action.Callback)
+			end)
+		end
+	end)
+	if not ok then
+		popup.close()
+		error(err, 2)
+	end
+	return handle
+end
+
 function Window:OpenCommandPalette(query: string?)
 	self.palette:open(query)
+end
+
+-- Work reports progress through its context. Call BeginCommit before effects that cannot be cancelled.
+function Window:RunTask(options: Tasks.Options, work: (Tasks.Context) -> string?)
+	self.tasks:run(options, work)
+end
+
+function Window:OpenTasks()
+	self.tasks:open()
+end
+
+function Window:OpenLayoutEditor()
+	self.layoutEditor:open()
 end
 
 function Window:AddHeaderAction(options: { Icon: string, Tooltip: string?, Callback: () -> () })
